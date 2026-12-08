@@ -226,13 +226,8 @@
         validateOptionalDetails(booking);
         if (hasOwn(booking, 'totalCents') && !isCents(booking.totalCents)) fail('INVALID_BOOKING', 'У бронирования неверная итоговая сумма.');
         if (hasOwn(booking, 'nightlyRates')) {
-            if (!Array.isArray(booking.nightlyRates) || booking.nightlyRates.length !== nights) fail('INVALID_BOOKING', 'У бронирования повреждён список ночных цен.');
-            let total = 0;
-            booking.nightlyRates.forEach((rate, index) => {
-                if (!isObject(rate) || rate.date !== addDays(booking.checkIn, index) || !isCents(rate.cents)) fail('INVALID_BOOKING', 'У бронирования повреждён список ночных цен.');
-                total += rate.cents;
-            });
-            if (!isCents(total) || (hasOwn(booking, 'totalCents') && total !== booking.totalCents)) fail('INVALID_BOOKING', 'Итог бронирования не совпадает с суммой ночей.');
+            const total = sumNightlyRates(booking, nights);
+            if (hasOwn(booking, 'totalCents') && total !== booking.totalCents) fail('INVALID_BOOKING', 'Итог бронирования не совпадает с суммой ночей.');
         }
         if (hasOwn(booking, 'advancePayment')) validateAdvancePayment(booking.advancePayment, booking);
         if (hasOwn(booking, 'paymentEntries') || hasOwn(booking, 'deletedPaymentIds')) getPaymentSummary(booking);
@@ -249,8 +244,24 @@
         });
     }
 
+    // A complete saved nightly ledger is authoritative even if the legacy
+    // record has no totalCents. The rounded-average fallback is only for
+    // records without a nightly ledger. Validate every date/cent as before.
+    function sumNightlyRates(booking, nights = getNights(booking.checkIn, booking.checkOut)) {
+        const rates = booking.nightlyRates;
+        if (!Array.isArray(rates) || rates.length !== nights) fail('INVALID_BOOKING', 'У бронирования повреждён список ночных цен.');
+        let total = 0;
+        rates.forEach((rate, index) => {
+            if (!isObject(rate) || rate.date !== addDays(booking.checkIn, index) || !isCents(rate.cents)) fail('INVALID_BOOKING', 'У бронирования повреждён список ночных цен.');
+            total += rate.cents;
+            if (!isCents(total)) fail('INVALID_BOOKING', 'Итог бронирования слишком велик.');
+        });
+        return total;
+    }
+
     function getBookingTotalCents(booking) {
         if (isCents(booking.totalCents)) return booking.totalCents;
+        if (hasOwn(booking, 'nightlyRates')) return sumNightlyRates(booking);
         const total = Math.round(getNights(booking.checkIn, booking.checkOut) * readPrice(booking.price)) * 100;
         if (!isCents(total)) fail('INVALID_PRICE', 'Сумма бронирования слишком велика.');
         return total;
@@ -263,7 +274,7 @@
         }
         const hasAmount = hasOwn(payment, 'amountCents');
         const hasDate = hasOwn(payment, 'receivedOn');
-        if (booking.totalCents === 0 && payment.status === 'received' && !hasAmount) {
+        if ((booking.totalCents === 0 || (Array.isArray(booking.nightlyRates) && getBookingTotalCents(booking) === 0)) && payment.status === 'received' && !hasAmount) {
             fail('INVALID_ADVANCE_PAYMENT', 'Нельзя указать бесплатное проживание при неизвестной сумме уже полученной предоплаты.');
         }
         if (payment.status !== 'received' && (hasAmount || hasDate)) {
@@ -356,7 +367,7 @@
         if (!Number.isSafeInteger(recordedCents)) fail('INVALID_PAYMENT', 'Общая сумма оплат слишком велика.');
         const totalCents = getBookingTotalCents(booking);
         if (recordedCents > totalCents) fail('PAYMENT_EXCEEDS_TOTAL', 'Полученные оплаты превышают согласованную стоимость проживания.');
-        const complimentary = booking.totalCents === 0 && recordedCents === 0 && advance.status !== 'received';
+        const complimentary = (booking.totalCents === 0 || (Array.isArray(booking.nightlyRates) && totalCents === 0)) && recordedCents === 0 && advance.status !== 'received';
         const known = complimentary || advance.status === 'not_received' || (advance.status === 'received' && advance.amountCents !== null);
         const remainingCents = known ? totalCents - recordedCents : null;
         return { known, receivedCents: known ? recordedCents : null, remainingCents, recordedCents, fullyPaid: known && remainingCents === 0, entries };

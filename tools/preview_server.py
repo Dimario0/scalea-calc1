@@ -4,7 +4,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-ALLOWED = {"preview.html", "app.js", "data.js", "preview-store.js", "web_ready_bg.jpg", "ui.css"}
+ALLOWED = {"preview.html", "app.js", "data.js", "preview-store.js", "income.js", "backup.js", "web_ready_bg.jpg", "ui.css"}
 
 
 class PreviewHandler(SimpleHTTPRequestHandler):
@@ -29,7 +29,7 @@ class PreviewHandler(SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", "connect-src 'none'; object-src 'none'; base-uri 'self'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; connect-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'")
         super().end_headers()
 
 
