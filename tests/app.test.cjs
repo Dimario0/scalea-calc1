@@ -7,8 +7,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const {webcrypto} = require('node:crypto');
+const B = require('../backup.js');
 const D = require('../data.js');
 const appSource = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+const incomeSource = fs.readFileSync(path.join(__dirname, '..', 'income.js'), 'utf8');
+const backupSource = fs.readFileSync(path.join(__dirname, '..', 'backup.js'), 'utf8');
 const dataSource = fs.readFileSync(path.join(__dirname, '..', 'data.js'), 'utf8');
 const clone = value => JSON.parse(JSON.stringify(value));
 const snapshot = value => ({ val: () => clone(value) });
@@ -93,11 +97,11 @@ class World {
     }
 
     client(name, { load = true, online = true, signedIn = true, withoutRecoveryUI = false,
-        locationHref = 'https://synthetic.example.invalid/calculator/?view=calendar#calendar' } = {}) {
+        locationHref = 'https://synthetic.example.invalid/calculator/?view=calendar#calendar', backupEnabled = false } = {}) {
         const ui = dom({ withoutRecoveryUI });
         const c = {
             name, ui, connected: false, cache: null, subscriptions: { data: [], connection: [] },
-            paths: [], transactions: [], authCallback: null, blob: null, timers: [], windows: [], signOutCalls: 0, uuid: 0,
+            paths: [], freshReads: [], readFailure: null, onFreshRead: null, transactions: [], intervals:new Map(), authCallback: null, blob: null, timers: [], windows: [], signOutCalls: 0, uuid: 0,
             signInCalls: [], passwordResetRequests: [], confirmCalls: [], confirmResult: true,
             navigationAttempts: [], navigations: [], navigationError: null
         };
@@ -110,6 +114,14 @@ class World {
             const result = {
                 on: (event, callback, error) => { assert.equal(event, 'value'); c.subscriptions[kind].push({ callback, error }); },
                 off: (event, callback) => { assert.equal(event, 'value'); c.subscriptions[kind] = c.subscriptions[kind].filter(item => item.callback !== callback); },
+                get: async () => {
+                    assert.equal(kind,'data');
+                    const activeListeners = c.subscriptions.data.length;
+                    c.freshReads.push(activeListeners);
+                    if (c.onFreshRead) await c.onFreshRead();
+                    if (c.readFailure) throw c.readFailure;
+                    return snapshot(activeListeners ? c.cache : this.data);
+                },
                 set: () => { throw new Error('Whole-state set is forbidden'); },
                 transaction: (update, completion, applyLocally) => {
                     assert.equal(applyLocally, false, 'No local success events before server confirmation');
@@ -160,15 +172,21 @@ class World {
                     c.navigations.push(String(value));
                 }
             },
-            crypto: { randomUUID: () => `synthetic-${name}-${++c.uuid}` },
+            crypto: { randomUUID: () => `synthetic-${name}-${++c.uuid}`, subtle:webcrypto.subtle },
+            TextEncoder, TextDecoder,
             confirm: message => { c.confirmCalls.push(message); return c.confirmResult; },
-            setTimeout: callback => { c.timers.push(callback); return c.timers.length; },
+            setTimeout: (callback, delay) => { c.timers.push(callback); return c.timers.length; },
+            clearTimeout: () => {},
+            setInterval: (callback, delay) => {const id=c.intervals.size+1;c.intervals.set(id,{callback,delay});return id;},
+            clearInterval: id => c.intervals.delete(id),
             addEventListener: (event, callback) => windowListeners.set(event, callback),
             navigator: { clipboard: { writeText: async () => {} } },
             open: (...args) => c.windows.push(args),
-            firebase: { initializeApp: config => assert.equal(Object.keys(config).length, 0), auth: () => auth, database: () => ({ ref }) }
+            firebase: { SDK_VERSION:'10.8.1', initializeApp: config => assert.equal(Object.keys(config).length, 0), auth: () => auth, database: () => ({ ref }) }
         };
         context.window = context;
+        c.windowEvent = (name,event={}) => windowListeners.get(name)?.(event);
+        c.runInterval = delay => [...c.intervals.values()].filter(i=>i.delay===delay).forEach(i=>i.callback());
         c.context = vm.createContext(context);
         c.run = code => vm.runInContext(code, c.context, { timeout: 1000 });
         c.get = ui.get;
@@ -227,6 +245,16 @@ class World {
             return event;
         };
         c.run(dataSource);
+        c.run(incomeSource);
+        c.run(backupSource);
+        if (backupEnabled) {
+            context.isSecureContext = true; context.showDirectoryPicker = async () => ({});
+            context.indexedDB = {}; context.navigator.locks = {request:async (_,cb)=>cb()};
+            context.ScaleaBackup = {...context.ScaleaBackup,createIDBStore:()=>({get:async()=>null,put:async()=>{}}),createCoordinator:options=>{
+                c.backupOptions=options;
+                return {refresh:async()=>true,tick:async()=>false,dispose:()=>{},busy:false};
+            }};
+        }
         c.run('const firebaseConfig = {};\n' + appSource);
         this.clients.push(c);
         if (signedIn) c.authenticate({ uid: `synthetic-user-${name}` });
@@ -1560,4 +1588,208 @@ test('unknown historical payment state is never treated as a debt or allowed to 
     assert.equal(c.transactions.length, 0); assert.deepEqual(w.data.bookings[0], old);
     c.filter('bookingFilter', 'balance'); assert.doesNotMatch(c.listHTML(), /UNKNOWN LEGACY GUEST/);
     c.filter('bookingFilter', 'unknown'); assert.match(c.listHTML(), /UNKNOWN LEGACY GUEST/);
+});
+
+test('integrated income uses the same read-only live data, period independently, CSV no transactions', async () => {
+    const fixture=booking('demo-cross','2026-12-30','2027-01-03',{
+        advancePayment:{status:'received',amountCents:10000,receivedOn:'2026-11-10'},
+        paymentEntries:{p:{id:'p',amountCents:2000}}
+    });
+    const world=new World({bookings:[fixture]});
+    const c=world.client('income');
+    c.context.toggleMobileView('income');
+    c.get('incomeYear').value='2027';c.get('incomeYear').dispatch('input');
+    c.get('incomeMonth').value='1';c.get('incomeMonth').dispatch('change');
+    assert.equal(c.get('incomeStayTotal').textContent,'120 €');
+    assert.equal(c.get('incomeUndated').textContent,'20 €');
+    assert.equal(c.get('incomeBalance').textContent,'120 €');
+    assert.equal(c.get('incomeCash').textContent,'0 €');
+    assert.equal(c.get('incomeReport').classList.contains('hidden'),false);
+    c.get('incomeYear').value='2026';c.get('incomeYear').dispatch('input');
+    c.get('incomeMonth').value='11';c.get('incomeMonth').dispatch('change');
+    assert.equal(c.get('incomeStayTotal').textContent,'0 €');
+    assert.equal(c.get('incomeCash').textContent,'100 €');
+    c.get('incomeCsv').onclick();
+    const csv=await c.blob.text();assert.match(csv,/Залог/);assert.match(csv,/2026-11-10/);
+    assert.equal(c.transactions.length,0);assert.deepEqual(world.data.bookings,[fixture]);
+    c.connect(false);
+    assert.equal(c.get('incomeCsv').disabled,true);
+    assert.match(c.get('incomeStatus').textContent,/Нет связи/);
+    c.failRead();assert.equal(c.get('incomeReport').classList.contains('hidden'),true);
+    c.connect(true);c.receive(world.data);assert.equal(c.get('incomeReport').classList.contains('hidden'),false);
+    assert.equal(c.transactions.length,0);
+});
+
+test('candidate server snapshot detaches its sole cache listener, reads newer synthetic server data, restores live subscription and does not mutate server',async()=>{
+    const world=new World({bookings:[booking('old','2027-01-01','2027-01-02')]});
+    const c=world.client('backup',{backupEnabled:true});
+    world.data={bookings:[booking('new','2027-01-03','2027-01-05')],extra:{synthetic:true}};
+    const fresh=await c.backupOptions.readFresh();
+    assert.deepEqual(clone(fresh.data),world.data);
+    assert.deepEqual(c.freshReads,[0]);assert.equal(c.subscriptions.data.length,1);
+    assert.equal(fresh.isCurrent(),true);assert.equal(c.transactions.length,0);
+    assert.equal(c.get('editBookingBtn').disabled,true); c.receive(world.data);
+    c.readFailure=Error('FAKE denied');
+    await assert.rejects(c.backupOptions.readFresh(),/Кэш не сохранён/);
+    assert.equal(c.subscriptions.data.length,1);
+    assert.equal(c.get('editBookingBtn').disabled,true);c.receive(world.data);
+    c.readFailure=null;c.onFreshRead=()=>{c.connect(false);};
+    await assert.rejects(c.backupOptions.readFresh(),/Соединение изменилось/);
+    assert.equal(c.subscriptions.data.length,1);assert.equal(fresh.isCurrent(),false);
+    assert.equal(c.transactions.length,0);
+});
+
+test('R1 QA-01: open income refreshes on date timer/focus/visibility without backup and with backup; CSV uses same exact render',async()=>{
+    for (const enabled of [false,true]) {
+        const world=new World({bookings:[D.buildBookingEdit({total:'100.01'},booking('clock','2026-12-05','2026-12-08'))]});
+        const c=world.client('date-'+enabled,{backupEnabled:enabled});
+        c.run("globalThis.day=6; const OriginalDate=Date; globalThis.Date=class extends OriginalDate {constructor(...args){super(...(args.length?args:[2026,11,day,12]));}};");
+        c.context.toggleMobileView('income');
+        c.get('incomeYear').value='2026'; c.get('incomeYear').dispatch('input');
+        c.get('incomeMonth').value='12'; c.get('incomeMonth').dispatch('change');
+        assert.equal(c.get('incomePast').textContent,'33,34 €');
+        assert.equal(c.get('incomeFuture').textContent,'66,67 €');
+        c.run('day=7');c.runInterval(1000);
+        assert.equal(c.get('incomePast').textContent,'66,68 €'); assert.equal(c.get('incomeFuture').textContent,'33,33 €');
+        c.run('day=6');c.windowEvent('focus');
+        assert.equal(c.get('incomePast').textContent,'33,34 €');
+        c.run('day=7'); c.ui.document.visibilityState='visible'; c.ui.documentListeners.get('visibilitychange')();
+        assert.equal(c.get('incomePast').textContent,'66,68 €');
+        c.run('day=8'); c.get('incomeCsv').onclick(); // before next tick
+        assert.equal(c.get('incomePast').textContent,'100,01 €');assert.equal(c.get('incomeFuture').textContent,'0 €');
+        const csv=await c.blob.text();
+        assert.match(csv,/"Прожитые ночи";"";"";"";"";"";"100,01"/);
+        assert.match(csv,/"Предстоящие ночи";"";"";"";"";"";"0,00"/);
+        assert.equal(c.get('incomeMonth').value,'12');assert.equal(c.transactions.length,0);
+    }
+});
+
+test('R1 F1: actual imported old nightly ledger without total agrees in booking card, income, CSV and balance',async()=>{
+    const record=booking('old-ledger','2027-05-01','2027-05-03',{price:62.43,nightlyRates:[{date:'2027-05-01',cents:5981},{date:'2027-05-02',cents:6504}],advancePayment:{status:'not_received'}});
+    const averageOnly=booking('avg','2027-06-01','2027-06-03',{price:62.43,advancePayment:{status:'not_received'}});
+    assert.equal(D.getBookingTotalCents(averageOnly),12500,'old average-only remains rounded');
+    const w=new World(),c=w.client('amount');
+    const importing=c.import({bookings:[record,averageOnly]});await flush();w.commit(c);await importing;
+    assert.equal(w.data.bookings[0].totalCents,undefined); // no destructive normalization
+    c.context.toggleMobileView('income');
+    c.get('incomeYear').value='2027';c.get('incomeYear').dispatch('input');
+    c.get('incomeMonth').value='5';c.get('incomeMonth').dispatch('change');
+    assert.equal(c.get('incomeStayTotal').textContent,'124,85 €');assert.equal(c.get('incomeBalance').textContent,'124,85 €');
+    c.get('incomeCsv').onclick();const csv=await c.blob.text();assert.equal((csv.match(/124,85/g)||[]).length>=3,true);
+    c.context.openDeleteModal(record.id);
+    assert.match(c.get('deleteModalInfo').innerHTML,/124,85/);assert.match(c.get('paymentSummary').innerHTML,/124,85/);
+    c.context.editSelectedBooking();assert.equal(c.get('agreedTotal').value,'124.85');
+});
+
+test('R1 F4: fresh get does not enable edits before renewed valid listener; retired callbacks cannot enable writing',async()=>{
+    const record=booking('sample','2027-01-01','2027-01-02'), w=new World({bookings:[record]});
+    const c=w.client('renewed',{backupEnabled:true});
+    const retired=c.subscriptions.data[0].callback;
+    assert.equal(c.get('editBookingBtn').disabled,false);
+    const result=await c.backupOptions.readFresh();
+    assert.equal(result.isCurrent(),true);
+    assert.equal(c.get('editBookingBtn').disabled,true);
+    assert.match(c.get('syncBanner').textContent,/первое значение/);
+    retired(snapshot({bookings:[record]}));
+    assert.equal(c.get('editBookingBtn').disabled,true);
+    c.fill('2027-02-01','2027-02-02');await c.submit();assert.equal(c.transactions.length,0);
+    c.receive(w.data);
+    assert.equal(c.get('editBookingBtn').disabled,false);
+    c.fill('2027-02-01','2027-02-02');const p=c.submit();await flush();assert.equal(c.transactions.length,1);w.commit(c);await p;
+    c.readFailure=Error('denied synthetic');
+    await assert.rejects(c.backupOptions.readFresh(),/Кэш не сохранён/);
+    assert.equal(c.get('editBookingBtn').disabled,true);
+    c.failRead();assert.equal(c.get('editBookingBtn').disabled,true);
+    c.readFailure=null;c.receive(w.data);assert.equal(c.get('editBookingBtn').disabled,false);
+});
+
+test('R1 F4: timeout and late read are drained before attaching; new session remains blocked until its own listener',async()=>{
+    const w=new World({bookings:[booking('old','2027-01-01','2027-01-02')]});
+    const c=w.client('late',{backupEnabled:true});
+    const retired=c.subscriptions.data[0].callback;
+    let release; c.onFreshRead=()=>new Promise(r=>{release=r;});
+    const pending=c.backupOptions.readFresh();await flush();assert.ok(release);
+    const timeout=c.timers.at(-1);timeout();
+    await assert.rejects(pending,/вовремя/);
+    assert.equal(c.subscriptions.data.length,0);assert.equal(c.get('editBookingBtn').disabled,true);
+    // No attempt to write; assert that a changed synthetic session starts locked.
+    c.authenticate({uid:'synthetic-new-session'});c.connect(true);
+    retired(snapshot(w.data));assert.equal(c.subscriptions.data.length,0);assert.equal(c.get('editBookingBtn').disabled,true);
+    release();await flush();
+    // the tracked read can require a few extra microtasks after underlying completion
+    for(let i=0;i<5&&!c.subscriptions.data.length;i++)await flush();
+    assert.equal(c.subscriptions.data.length,1);
+    assert.equal(c.get('editBookingBtn').disabled,true);
+    c.receive({bookings:[]});assert.equal(c.get('editBookingBtn').disabled,false);
+    assert.equal(c.transactions.length,0);
+});
+
+test('R1 manual import: pending synthetic file read invalidated when session changes, with no write or confirmation',async()=>{
+    const w=new World(),c=w.client('import-session');
+    const input=c.get('fileInputMobile');input.value='selected';
+    let release;input.files=[{name:'synthetic.json',size:100,text:()=>new Promise(r=>{release=r;})}];
+    const pending=c.context.uploadBackup(input);await flush();assert.ok(release);
+    c.authenticate({uid:'different-synthetic-session'});c.connect(true);c.receive({bookings:[]});
+    release(JSON.stringify({bookings:[]}));await pending;
+    assert.equal(c.confirmCalls.length,0);assert.equal(c.transactions.length,0);assert.equal(input.value,'');
+});
+
+test('R1 manual import: cancelled/late proof-byte read cannot continue under a new synthetic session',async()=>{
+    const w=new World(),c=w.client('proof-session');
+    const at=new Date('2027-01-01T00:00:00Z');
+    const text=JSON.stringify(B.makeExport({bookings:[]},at,'demo',true,true),null,2);
+    const filename='synthetic.pending.json', actual=new File([text],filename);
+    const digest=require('node:crypto').createHash('sha256').update(text).digest('hex');
+    const marker=new File([JSON.stringify({format:'scaleastay-snapshot-proof-v1',filename,bytes:actual.size,sha256:digest})],'synthetic.verified');
+    let release;
+    const delayed={name:filename,size:actual.size,text:()=>actual.text(),arrayBuffer:()=>new Promise(r=>{release=r;})};
+    const input=c.get('fileInputDesktop'); input.files=[delayed,marker]; input.value='selected';
+    const pending=c.context.uploadBackup(input);
+    for(let i=0;i<30&&!release;i++)await new Promise(r=>setTimeout(r,2));
+    assert.ok(release);
+    c.authenticate({uid:'new-synthetic-session'});c.connect(true);c.receive({bookings:[]});
+    release(await actual.arrayBuffer());await pending;
+    assert.equal(c.confirmCalls.length,0);assert.equal(c.transactions.length,0);assert.equal(input.value,'');
+});
+
+test('R1 QA-03: normal mobile/desktop input accepts valid JSON at limit−1 and exact, refuses limit+1 before confirmation',async t=>{
+    const limit=B.MAX_IMPORT_BYTES;
+    for(const [size,expected] of [[limit-1,true],[limit,true],[limit+1,false]]) {
+        const w=new World(), c=w.client('size-'+size);
+        const raw={bookings:[booking('sample','2027-09-01','2027-09-02')], padding:''};
+        const at=new Date('2027-01-01T00:00:00Z');
+        const serialize=()=>JSON.stringify(B.makeExport(raw,at,'demo',true,true),null,2);
+        raw.padding='x'.repeat(size-Buffer.byteLength(serialize()));
+        const text=serialize(), name='synthetic.pending.json';
+        const file=new File([text],name), digest=require('node:crypto').createHash('sha256').update(text).digest('hex');
+        assert.equal(file.size,size);
+        const marker=new File([JSON.stringify({format:'scaleastay-snapshot-proof-v1',filename:name,bytes:size,sha256:digest})],'synthetic.verified');
+        const input=c.get(size===limit?'fileInputDesktop':'fileInputMobile');input.files=[file,marker];input.value='selected';
+        const pending=c.context.uploadBackup(input);
+        if(expected){
+            for(let i=0;i<300&&!w.pending.length;i++)await new Promise(r=>setTimeout(r,5));
+            assert.equal(w.pending.length,1);w.commit(c);await pending;assert.equal(w.data.bookings.length,1);
+        }else{await pending;assert.equal(c.transactions.length,0);assert.equal(c.confirmCalls.length,0);assert.match(c.get('actionError').textContent,/10 485 760/);}
+        assert.equal(input.value,'');
+        t.diagnostic('normal file input '+size+' bytes: '+(expected?'imported 1 booking':'rejected, 0 writes'));
+    }
+});
+
+test('R1: ordinary single JSON download and normal input share the inclusive size limit',async t=>{
+    for(const [size,expected] of [[B.MAX_IMPORT_BYTES,true],[B.MAX_IMPORT_BYTES+1,false]]) {
+        const raw={bookings:[booking('single-file','2027-09-01','2027-09-02')],padding:''}, at=new Date('2027-01-01T00:00:00Z');
+        const serialize=()=>JSON.stringify(B.makeExport(raw,at,'calendar',false,true),null,2);
+        raw.padding='x'.repeat(size-Buffer.byteLength(serialize())); const text=serialize();
+        const source=new World(raw).client('single-export-'+size);
+        source.context.downloadBackup();
+        if(expected){assert.equal(source.blob.size,size);assert.equal(JSON.parse(await source.blob.text()).bookings.length,1);}
+        else{assert.equal(source.blob,null);assert.match(source.get('actionError').textContent,/10 485 760/);}
+        const w=new World(),c=w.client('single-import-'+size), input=c.get('fileInputMobile');
+        input.files=[new File([text],'ordinary-legacy.json')];
+        const p=c.context.uploadBackup(input);
+        if(expected){for(let i=0;i<300&&!w.pending.length;i++)await new Promise(r=>setTimeout(r,5));assert.equal(w.pending.length,1);w.commit(c);await p;}
+        else{await p;assert.equal(c.transactions.length,0);assert.match(c.get('actionError').textContent,/10 485 760/);}
+        assert.equal(w.data.bookings.length,expected?1:0);
+        t.diagnostic('ordinary JSON '+size+': '+(expected?'download and import PASS':'both rejected'));
+    }
 });

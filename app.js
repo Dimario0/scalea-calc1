@@ -2,13 +2,18 @@
 (() => {
     'use strict';
     const D = window.ScaleaData;
+    const I = window.ScaleaIncome, B = window.ScaleaBackup;
     const preview = document.body.dataset.preview === 'true';
     const $ = id => document.getElementById(id);
     const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
     const initialDate = new Date();
     const state = { data: { bookings: [] }, currentDate: preview ? new Date(2027, 5, 1) : initialDate.getFullYear() < 2027 ? new Date(2027, 0, 1) : initialDate, selectedBooking: null, advanceBase: null, editingBooking: null, currentView: 'calendar' };
     let loaded = false, online = false, saving = false, refreshing = false, readError = false, writeError = false;
-    let adapter = null, auth = null, generation = 0, activeQuote = null, advanceDirty = false, paymentAttempt = null;
+    let adapter = null, auth = null, authUid = null, generation = 0, activeQuote = null, advanceDirty = false, paymentAttempt = null;
+    let backupCoordinator = null, backupReading = false, backupTimer = null, backupServerGetInFlight = null, connectionEpoch = 0, pickerOpen = false, pendingBackupWake = false;
+    let awaitingSubscription = false, importSequence = 0;
+    let incomeRenderedDay = null;
+    let incomeSelection = { year: (preview ? state.currentDate : initialDate).getFullYear(), month: (preview ? state.currentDate : initialDate).getMonth() + 1 };
     const checkInInput = $('checkIn'), checkOutInput = $('checkOut'), priceInput = $('price');
     const bookingDraftFields = ['guestName', 'guestPhone', 'guestNotes', 'checkIn', 'checkOut', 'price', 'agreedTotal', 'guestCount', 'arrivalTime', 'departureTime', 'cleaningStatus', 'inquirySource', 'depositStatus', 'depositAmount', 'depositDate'];
     const bookingDraftFingerprint = () => JSON.stringify({ fields: bookingDraftFields.map(id => String($(id).value ?? '')), quote: activeQuote });
@@ -53,11 +58,14 @@
         $('dataModalError').classList.remove('hidden');
     }
     function clearError() { ['actionError', 'deleteModalError', 'dataModalError'].forEach(id => $(id).classList.add('hidden')); }
-    function canWrite() { return loaded && online && !saving && !refreshing && !readError; }
+    function authStillCurrent() { return preview || !auth || !('currentUser' in auth) || (auth.currentUser?.uid || null) === authUid; }
+    function canWrite() { return authStillCurrent() && loaded && online && !saving && !refreshing && !readError && !backupReading && !awaitingSubscription; }
     function renderSync() {
         let kind, text;
         if (refreshing) {
             kind = 'loading'; text = 'Обновляем калькулятор…';
+        } else if (backupReading) {
+            kind = 'loading'; text = 'Читаем отдельный снимок для резервной копии; изменения временно недоступны.';
         } else if (saving) {
             kind = 'saving';
             text = online ? 'Сохраняем на сервере… Не закрывайте калькулятор до подтверждения.' : 'Связь прервалась во время сохранения. Ждём подключения — не закрывайте калькулятор.';
@@ -65,8 +73,8 @@
             kind = 'error'; text = 'Не удалось загрузить календарь. Изменения заблокированы. Повторите загрузку страницы после восстановления доступа.';
         } else if (!online) {
             kind = 'offline'; text = loaded ? 'Нет связи. Показана последняя загруженная копия. Изменения будут доступны после подключения.' : 'Ждём соединения для загрузки календаря…';
-        } else if (!loaded) {
-            kind = 'loading'; text = 'Загружаем календарь… Изменения пока недоступны.';
+        } else if (awaitingSubscription || !loaded) {
+            kind = 'loading'; text = awaitingSubscription ? 'Ждём первое значение текущей подписки. Изменения пока недоступны. При долгом ожидании обновите страницу после восстановления связи.' : 'Загружаем календарь… Изменения пока недоступны.';
         } else if (writeError) {
             kind = 'error'; text = 'Последнее изменение не сохранено. Данные оставлены в форме — проверьте сообщение и повторите действие.';
         } else {
@@ -85,18 +93,23 @@
         document.querySelectorAll('[data-export]').forEach(element => { element.disabled = !loaded || saving || refreshing; });
         const refreshButton = $('refreshCalculatorBtn');
         if (refreshButton) {
-            refreshButton.disabled = saving || refreshing;
+            refreshButton.disabled = saving || refreshing || backupReading;
             refreshButton.textContent = refreshing ? 'Обновляем…' : 'Обновить';
         }
         const current = state.selectedBooking && state.data.bookings.find(record => record.id === state.selectedBooking.id);
         const payments = current && D.getPaymentSummary(current);
         $('paymentEditor').disabled = !canWrite() || !payments || !payments.known || payments.fullyPaid;
         $('editBookingBtn').disabled = !canWrite();
+        if (state.currentView === 'income') renderIncome();
     }
-    function receiveData(raw) {
+    function receiveData(raw, currentSubscription = false) {
+        const externallyReady = !loaded || readError;
+        const firstLoad = externallyReady || awaitingSubscription;
         try {
             state.data = D.normalizeData(raw);
             loaded = true; readError = false;
+            if (currentSubscription) awaitingSubscription = false;
+            if (firstLoad && !writeError) clearError();
             render();
             syncSelectedBooking();
         } catch (error) {
@@ -104,9 +117,16 @@
             showError(error);
         }
         renderSync();
+        // The first value of our own renewed subscription is not a network
+        // recovery event. It must never bypass a folder failure cooldown.
+        kickBackup(externallyReady && loaded && online);
     }
-    function receiveConnection(value) { online = value; renderSync(); }
-    function receiveError(error) { readError = true; loaded = false; showError(error); renderSync(); }
+    function receiveConnection(value) {
+        const recovered = value && !online;
+        if (online !== value) connectionEpoch++;
+        online = value; renderSync(); kickBackup(recovered);
+    }
+    function receiveError(error) { connectionEpoch++; readError = true; loaded = false; showError('Не удалось прочитать календарь. Проверьте доступ и соединение; запись заблокирована.'); renderSync(); kickBackup(); }
     function syncSelectedBooking() {
         if (!state.selectedBooking || saving || !loaded) return;
         const current = state.data.bookings.find(record => record.id === state.selectedBooking.id);
@@ -142,16 +162,47 @@
         const ref = firebase.database().ref('scalea_app_data');
         const connectedRef = firebase.database().ref('.info/connected');
         const active = callback => value => { if (generation === userGeneration) callback(value); };
-        const onValue = active(snapshot => receiveData(snapshot.val()));
         const onConnection = active(snapshot => receiveConnection(snapshot.val() === true));
-        const onError = active(receiveError);
-        ref.on('value', onValue, onError);
-        connectedRef.on('value', onConnection, onError);
+        const onConnectionError = active(receiveError);
+        let subscriptionEpoch = 0, listener = null, disposed = false;
+        const validSession = () => !disposed && generation === userGeneration && authStillCurrent();
+        function detach() {
+            subscriptionEpoch++;
+            if (listener) ref.off('value', listener);
+            listener = null;
+            if (validSession()) { awaitingSubscription = true; renderSync(); }
+        }
+        function attach() {
+            if (!validSession() || listener) return;
+            awaitingSubscription = true; renderSync();
+            const id = ++subscriptionEpoch;
+            const validListener = () => validSession() && subscriptionEpoch === id;
+            // New callback identity for every listener, including the first of
+            // a new session. Ignore delayed events from retired subscriptions.
+            listener = snapshot => { if (validListener()) receiveData(snapshot.val(), true); };
+            const onError = error => { if (validListener()) receiveError(error); };
+            ref.on('value', listener, onError);
+        }
+        function attachWhenSafe() {
+            if (!validSession()) return;
+            // A timed-out get can finish later and feed a listener through the
+            // SDK's synthetic cache event. Do not attach any new listener until
+            // that underlying get has actually drained (also across sessions).
+            const pending = backupServerGetInFlight;
+            if (pending) pending.then(attachWhenSafe, attachWhenSafe);
+            else attach();
+        }
+        attachWhenSafe();
+        connectedRef.on('value', onConnection, onConnectionError);
         return {
             async mutate(operation) {
                 let validationError = null;
                 const result = await ref.transaction(current => {
                     validationError = null;
+                    if (!validSession()) {
+                        validationError = new Error('Сеанс изменился; сохранение отменено.');
+                        return undefined;
+                    }
                     try { return D.reduceOperation(current, operation); }
                     catch (error) { validationError = error; return undefined; }
                 }, undefined, false);
@@ -159,7 +210,46 @@
                 // The live listener owns state. A transaction result may already be
                 // older than a subsequent value event from another phone.
             },
-            dispose() { ref.off('value', onValue); connectedRef.off('value', onConnection); }
+            async readFresh() {
+                // Exact SDK version is deliberately gated: RTDB get() can use
+                // in-memory active-listener cache. Drop our only data listener
+                // before the read and block app writes until reattached. A
+                // different SDK requires revalidation of its cache behavior.
+                if (firebase.SDK_VERSION !== '10.8.1' || typeof ref.get !== 'function' || !B) {
+                    throw Object.assign(new Error('Версия Firebase не подтверждена для отдельного чтения. Автокопирование остановлено.'), { code: 'backup/sdk' });
+                }
+                if (backupServerGetInFlight || backupReading || !readyForBackup()) throw Object.assign(new Error('Свежий снимок пока недоступен.'), { code: 'backup/busy' });
+                const epoch = connectionEpoch;
+                const isCurrent = () => validSession() && connectionEpoch === epoch && canContinueBackup();
+                backupReading = true; renderSync();
+                let timer;
+                try {
+                    const data = await B.detachedRead({
+                        detach, attach: attachWhenSafe,
+                        get() {
+                            const pending = Promise.resolve()
+                                .then(() => { if (!isCurrent()) throw new Error('Session changed'); return ref.get(); })
+                                .then(snapshot => snapshot.val());
+                            const tracked = pending.finally(() => { if (backupServerGetInFlight === tracked) backupServerGetInFlight = null; });
+                            backupServerGetInFlight = tracked;
+                            return tracked;
+                        },
+                        timeout(promise) {
+                            return Promise.race([promise, new Promise((_, reject) => {
+                                timer = setTimeout(() => reject(Object.assign(new Error('Сервер не подтвердил чтение вовремя. Кэш не сохранён.'), { code: 'backup/timeout' })), 20000);
+                            })]);
+                        },
+                        isCurrent
+                    });
+                    // The original subscription still owns the UI. Do not use
+                    // this separately fetched snapshot to replace its state.
+                    return { data, isCurrent };
+                } finally {
+                    if (timer !== undefined) clearTimeout(timer);
+                    if (generation === userGeneration) { backupReading = false; renderSync(); }
+                }
+            },
+            dispose() { disposed = true; detach(); connectedRef.off('value', onConnection); }
         };
     }
 
@@ -231,7 +321,7 @@
         }
         $(ids.summary).textContent = summary;
     }
-    const isComplimentaryStay = booking => booking.totalCents === 0;
+    const isComplimentaryStay = booking => booking.totalCents === 0 || (Array.isArray(booking.nightlyRates) && D.getBookingTotalCents(booking) === 0);
     function advanceLabel(booking) {
         if (isComplimentaryStay(booking)) return 'Залог не требуется';
         const payment = D.getAdvancePayment(booking);
@@ -322,43 +412,226 @@
         bookingDraftBaseline = bookingDraftFingerprint();
     };
 
+    function canContinueBackup() {
+        return authStillCurrent() && loaded && online && !saving && !refreshing && !readError && window.navigator?.onLine !== false && Boolean(adapter);
+    }
+    function readyForBackup() { return canContinueBackup() && !awaitingSubscription && !backupReading && !backupServerGetInFlight; }
+    function kickBackup(retryNow = false) {
+        if (!backupCoordinator || pickerOpen) return;
+        if (backupCoordinator.busy) { if (retryNow) pendingBackupWake = true; return; }
+        void backupCoordinator.tick({ retryNow });
+    }
+    function backupDate(value) {
+        return value ? new Date(value).toLocaleString('ru-RU') : 'ещё нет';
+    }
+    function setupBackup(userKey) {
+        if (backupCoordinator) backupCoordinator.dispose();
+        backupCoordinator = null; pickerOpen = false; pendingBackupWake = false;
+        if (backupTimer !== null) { clearInterval(backupTimer); backupTimer = null; }
+        const supported = Boolean(B && window.isSecureContext && typeof window.showDirectoryPicker === 'function' &&
+            window.indexedDB && window.navigator?.locks && typeof crypto.randomUUID === 'function' && crypto.subtle && typeof TextEncoder === 'function');
+        const choose = $('backupChoose'), permit = $('backupPermit'), now = $('backupNow'), stop = $('backupStop');
+        choose.disabled = true; permit.disabled = true; now.disabled = true; now.textContent = 'Скопировать сейчас'; stop.disabled = true;
+        $('backupLast').textContent = ''; $('backupError').classList.add('hidden');
+        $('backupStatus').dataset.kind = supported ? 'loading' : 'offline';
+        const initial = supported ? (userKey ? 'Проверяем настройки папки…' : 'Войдите для настройки резервирования.') :
+            'Этот браузер не поддерживает запись в выбранную папку, необходимую для автокопирования. Скачивайте JSON вручную или используйте поддерживаемый настольный браузер.';
+        $('backupStatus').textContent = initial; $('backupIncomeStatus').textContent = initial;
+        if (!supported || !userKey) return;
+        const scope = (preview ? 'demo:' : 'calendar:') + userKey;
+        const coordinator = B.createCoordinator({
+            store: B.createIDBStore(window.indexedDB, scope),
+            lock: callback => window.navigator.locks.request('scaleastay-backup:' + scope, callback),
+            source: preview ? 'demo' : 'calendar',
+            now: () => new Date(), uuid: () => crypto.randomUUID(), isReady: readyForBackup,
+            async readFresh() {
+                const currentAdapter = adapter, epoch = connectionEpoch, session = generation;
+                if (!currentAdapter?.readFresh || !readyForBackup()) throw Object.assign(new Error('Снимок пока недоступен.'), { code: 'backup/offline' });
+                const fresh = await currentAdapter.readFresh();
+                const guard = () => adapter === currentAdapter && generation === session && connectionEpoch === epoch && canContinueBackup() &&
+                    (typeof fresh.isCurrent !== 'function' || fresh.isCurrent());
+                return { data: fresh.data, isCurrent: guard };
+            },
+            onStatus({ record, permission, busy, localError, ready }) {
+                const configured = Boolean(record.handle);
+                const pending = record.pendingCompletion;
+                const warning = record.lastWarning;
+                const failure = localError || record.lastError?.message;
+                const last = record.lastSuccess;
+                const status = busy ? 'Проверяем / создаём копию…' : pending ? 'Исход предыдущей копии неизвестен · проверьте оба файла в папке «' + (pending.details.folder || 'ранее выбранная') + '».' : !configured ? 'Автокопирование не настроено.' :
+                    permission !== 'granted' ? 'Доступ к папке не предоставлен. Возобновите разрешение.' :
+                    !ready ? 'Папка выбрана · ждём подтверждённого подключения.' : 'Автокопирование включено · ' + (record.handle.name || 'выбранная папка');
+                $('backupStatus').textContent = status;
+                $('backupStatus').dataset.kind = busy ? 'loading' : pending ? 'offline' : failure ? 'error' : configured && permission === 'granted' && ready ? 'ready' : 'offline';
+                const details = last ? 'Последняя проверенная копия: ' + backupDate(last.at) + ' · ' + last.filename + (last.proofFilename ? ' + ' + last.proofFilename : '') + (last.folder ? ' · папка «' + last.folder + '»' : '') + ' · ' + last.bookingCount + ' броней' : 'Последняя проверенная копия: ещё нет.';
+                $('backupLast').textContent = details + (warning ? ' Внимание: ' + warning : '');
+                $('backupError').dataset.kind = pending ? 'offline' : 'error';
+                $('backupError').textContent = failure ? (record.lastError ? backupDate(record.lastError.at) + ' · ' : backupDate(new Date().toISOString()) + ' · ') + failure : '';
+                $('backupError').classList.toggle('hidden', !failure);
+                $('backupIncomeStatus').textContent = status + ' ' + (last ? 'Последняя: ' + backupDate(last.at) + '.' : 'Копий ещё нет.') + (failure ? (pending ? ' Требуется проверка: ' : ' Ошибка: ') + failure : '') + (warning ? ' Внимание: ' + warning : '');
+                choose.disabled = busy; permit.disabled = busy || (!configured && !pending) || permission === 'granted';
+                now.textContent = pending ? 'Проверить исход копии' : 'Скопировать сейчас';
+                now.disabled = busy || (!pending && (!configured || permission !== 'granted' || !ready));
+                stop.disabled = busy || !configured;
+                if (!busy && pendingBackupWake) { pendingBackupWake = false; Promise.resolve().then(() => kickBackup(true)); }
+            }
+        });
+        backupCoordinator = coordinator;
+        choose.onclick = async () => {
+            if (pickerOpen) return;
+            pickerOpen = true; choose.disabled = true;
+            try {
+                const handle = await window.showDirectoryPicker({ mode: 'readwrite', id: preview ? 'scalea-demo' : 'scalea-calendar' });
+                if (backupCoordinator === coordinator) await coordinator.choose(handle);
+            } catch (e) {
+                if (backupCoordinator !== coordinator || e?.name === 'AbortError') return;
+                const message = B.errorText(e);
+                $('backupError').textContent = backupDate(new Date().toISOString()) + ' · ' + message; $('backupError').classList.remove('hidden');
+            } finally { if (backupCoordinator === coordinator) { pickerOpen = false; choose.disabled = false; } }
+        };
+        permit.onclick = async () => { if (pickerOpen) return; pickerOpen = true; permit.disabled = true; try { await coordinator.resume(); } finally { if (backupCoordinator === coordinator) pickerOpen = false; } };
+        now.onclick = () => coordinator.tick({ force: true });
+        stop.onclick = () => coordinator.disable();
+        void coordinator.refresh().then(() => { if (backupCoordinator === coordinator && readyForBackup()) kickBackup(true); });
+        backupTimer = setInterval(() => kickBackup(), 60000);
+    }
+    function refreshIncomeDay() {
+        const today = D.todayStr();
+        if (state.currentView === 'income' && today !== incomeRenderedDay) renderIncome(today);
+    }
+    // Runs even when automatic backups are disabled or unsupported. Only the
+    // date is checked each second; the report is recalculated on a new local day.
+    if (typeof window.setInterval === 'function') window.setInterval(refreshIncomeDay, 1000);
+    window.addEventListener('focus', () => { refreshIncomeDay(); kickBackup(true); });
+    window.addEventListener('pageshow', () => { refreshIncomeDay(); kickBackup(true); });
+    window.addEventListener('online', () => { connectionEpoch++; kickBackup(true); });
+    window.addEventListener('offline', () => { connectionEpoch++; kickBackup(); });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { refreshIncomeDay(); kickBackup(true); } });
     window.downloadBackup = () => {
         if (!loaded || saving) { showError('Сначала дождитесь загрузки и завершения сохранения.'); return; }
-        const exported = { ...state.data, _scaleaExport: { version: 2, exportedAt: new Date().toISOString(), source: preview ? 'demo' : 'calendar', connected: online, directRates2027: D.DIRECT_RATES_2027 } };
-        const url = URL.createObjectURL(new Blob([JSON.stringify(exported, null, 2)], { type: 'application/json' }));
+        const exported = B.makeExport(state.data, new Date(), preview ? 'demo' : 'calendar', false, online);
+        const blob = new Blob([JSON.stringify(exported, null, 2)], { type: 'application/json' });
+        try { B.assertSize(blob.size); } catch (error) { showError(B.errorText(error)); return; }
+        const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url; link.download = `scaleastay_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
         document.body.appendChild(link); link.click(); link.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
     window.uploadBackup = async input => {
-        const file = input.files[0];
-        if (!file) return;
-        clearError();
+        const files = Array.from(input.files || []);
+        if (!files.length) return;
+        const session = generation, sourceAdapter = adapter, ticket = ++importSequence;
+        const isCurrent = () => authStillCurrent() && generation === session && adapter === sourceAdapter && importSequence === ticket;
+        const assertCurrent = () => {
+            if (!isCurrent()) throw Object.assign(new Error('Сеанс импорта изменился.'), { code: 'backup/import-session' });
+        };
+        clearError(); renderSync();
         try {
-            if (!canWrite()) throw new Error('Not connected');
-            if (file.size > 10 * 1024 * 1024) { showError('Файл слишком большой. Допустимо до 10 МБ.'); return; }
-            const prepared = D.prepareImport(JSON.parse(await file.text()));
+            if (!canWrite()) { showError('Дождитесь загрузки календаря и подтверждённого подключения.'); return; }
+            const prepared = await B.prepareRecoveryFiles(files, assertCurrent);
+            assertCurrent();
+            if (!canWrite()) { showError('Календарь больше не готов к записи. Выберите файл ещё раз после подключения.'); return; }
             if (!confirm(`Добавить брони из копии (${prepared.bookings.length})? Существующие записи и тарифы сохранятся. При конфликте весь импорт будет отменён.`)) return;
-            if (await runOperation({ type: 'import', bookings: prepared.bookings })) {
+            assertCurrent();
+            if (!canWrite()) { showError('Календарь больше не готов к записи. Импорт отменён.'); return; }
+            if (await runOperation({ type: 'import', bookings: prepared.bookings }) && isCurrent()) {
                 $('syncBanner').textContent = 'Брони из копии проверены и сохранены. Существующие записи и тарифы сохранены.';
                 toggleMobileView('calendar');
             }
-        } catch (error) { showError(error instanceof SyntaxError ? 'Файл содержит некорректный JSON. Данные не изменены.' : error); }
-        finally { input.value = ''; }
+        } catch (error) {
+            if (!isCurrent()) return; // never report or apply an older session's file in a new account
+            showError(error instanceof SyntaxError ? 'Файл содержит некорректный JSON. Данные не изменены.' :
+                error?.code?.startsWith?.('backup/') ? B.errorText(error) : error);
+        } finally { if (importSequence === ticket) input.value = ''; }
     };
 
+    function reportIncome(today) {
+        return I.getReport(state.data, incomeSelection.year, incomeSelection.month, today);
+    }
+    function renderIncome(today = D.todayStr()) {
+        incomeRenderedDay = today;
+        if (!I) return;
+        const valid = Number.isInteger(incomeSelection.year) && incomeSelection.year >= 1 && incomeSelection.year <= 9999 &&
+            Number.isInteger(incomeSelection.month) && incomeSelection.month >= 0 && incomeSelection.month <= 12;
+        const usable = loaded && !readError && valid;
+        $('incomeReport').classList.toggle('hidden', !usable);
+        $('incomeCsv').disabled = !usable || !online || awaitingSubscription;
+        const notice = $('incomeStatus');
+        notice.classList.toggle('hidden', usable && online && !saving && !backupReading && !awaitingSubscription);
+        notice.dataset.kind = !valid || readError ? 'error' : !online ? 'offline' : 'loading';
+        notice.textContent = !valid ? 'Укажите год от 1 до 9999.' : readError ? 'Не удалось получить данные. Отчёт скрыт до восстановления доступа.' :
+            !loaded ? 'Ждём загрузки календаря.' : !online ? 'Нет связи. Показана последняя загруженная копия; CSV отключён до подключения.' :
+            saving ? 'Показаны подтверждённые ранее сведения; новое изменение ещё не сохранено.' : backupReading ? 'Выполняется отдельное чтение для резервной копии.' : awaitingSubscription ? 'Ждём обновление подписки; показаны прежние сведения.' : '';
+        if (!usable) {
+            for (const id of ['incomeStayRows', 'incomeCashRows', 'incomeUndatedRows', 'incomeBalanceRows', 'incomeQuestionRows']) $(id).innerHTML = '';
+            return;
+        }
+        let report;
+        try { report = reportIncome(today); } catch {
+            $('incomeReport').classList.add('hidden'); $('incomeCsv').disabled = true;
+            notice.textContent = 'Не удалось рассчитать отчёт: проверьте данные и период.';
+            notice.dataset.kind = 'error'; notice.classList.remove('hidden'); return;
+        }
+        const money = D.formatMoney, nights = n => n + ' ночей';
+        const update = (id, value) => { $(id).textContent = value; };
+        update('incomeStayTotal', money(report.stay.totalCents));
+        update('incomeStayNights', nights(report.stay.pastNights + report.stay.futureNights));
+        update('incomePast', money(report.stay.pastCents)); update('incomePastNights', nights(report.stay.pastNights));
+        update('incomeFuture', money(report.stay.futureCents)); update('incomeFutureNights', nights(report.stay.futureNights));
+        update('incomeCash', money(report.receipts.totalCents));
+        update('incomeCashSplit', 'Залоги: ' + money(report.receipts.advanceCents) + ' · Доплаты: ' + money(report.receipts.laterCents));
+        update('incomeUndated', money(report.undated.totalCents));
+        update('incomeBalance', money(report.balances.totalCents)); update('incomeKnown', 'Броней с известной оплатой: ' + report.balances.knownCount);
+        update('incomeUnknown', String(report.questions.length));
+        const row = (item, detail, amount) => '<div class="income-row"><div><button type="button" class="ss-button" data-income-booking="' + escapeHtml(item.id) +
+            '"><strong>' + escapeHtml(item.guest) + '</strong><small>' + escapeHtml(dateLabel(item.checkIn) + ' — ' + dateLabel(item.checkOut)) +
+            '</small><small>' + escapeHtml(detail) + '</small></button></div>' + (amount === null ? '' : '<b>' + escapeHtml(money(amount)) + '</b>') + '</div>';
+        const show = (id, entries, describe, amount, empty = 'Нет записей за выбранный период.') => {
+            $(id).innerHTML = entries.length ? entries.map(item => row(item, describe(item), amount(item))).join('') : '<p class="ss-help">' + empty + '</p>';
+        };
+        const kind = entry => entry.kind === 'advance' ? 'Залог' : 'Доплата';
+        show('incomeStayRows', report.stay.rows, r => 'Прожито: ' + r.pastNights + ' · Предстоит: ' + r.futureNights, r => r.totalCents);
+        show('incomeCashRows', report.receipts.rows, r => kind(r) + ' · ' + dateLabel(r.receivedOn), r => r.amountCents);
+        show('incomeUndatedRows', report.undated.rows, r => kind(r) + ' · Дата неизвестна', r => r.amountCents);
+        show('incomeBalanceRows', report.balances.rows, () => 'Остаток за всю бронь', r => r.amountCents, 'Нет положительных известных остатков.');
+        show('incomeQuestionRows', report.questions, r => r.reason + (r.receivedOn ? ' · ' + dateLabel(r.receivedOn) : ''), () => null, 'Нет записей на уточнение.');
+        return report;
+    }
+    $('incomeYear').value = String(incomeSelection.year);
+    $('incomeMonth').value = String(incomeSelection.month);
+    $('incomeYear').addEventListener('input', () => { incomeSelection.year = Number($('incomeYear').value); renderIncome(); });
+    $('incomeMonth').addEventListener('change', () => { incomeSelection.month = Number($('incomeMonth').value); renderIncome(); });
+    $('incomeToday').onclick = () => {
+        const now = new Date(); incomeSelection = { year: now.getFullYear(), month: now.getMonth() + 1 };
+        $('incomeYear').value = String(incomeSelection.year); $('incomeMonth').value = String(incomeSelection.month); renderIncome();
+    };
+    $('incomeReport').addEventListener('click', event => {
+        const target = event.target.closest('[data-income-booking]');
+        if (target && loaded && !readError) openDeleteModal(target.dataset.incomeBooking);
+    });
+    $('incomeCsv').onclick = () => {
+        if (!I || !loaded || !online || readError || awaitingSubscription) return;
+        try {
+            const report = renderIncome(D.todayStr());
+            if (!report) return;
+            const url = URL.createObjectURL(new Blob([I.csv(report)], { type: 'text/csv;charset=utf-8' }));
+            const link = document.createElement('a'); link.href = url; link.download = 'scaleastay-income-' + report.prefix + '.csv';
+            document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+        } catch { showError('Не удалось сформировать CSV. Проверьте период и данные.'); }
+    };
     window.toggleMobileView = view => {
-        ['navCal', 'navBookings', 'navAdd', 'navMore'].forEach(id => { $(id).classList.remove('is-active'); $(id).removeAttribute?.('aria-current'); });
-        ['sidebarPanel', 'calendarView', 'bookingsView', 'moreView'].forEach(id => $(id).classList.add('hidden'));
+        ['navCal', 'navBookings', 'navAdd', 'navIncome', 'navMore'].forEach(id => { $(id).classList.remove('is-active'); $(id).removeAttribute?.('aria-current'); });
+        ['sidebarPanel', 'calendarView', 'bookingsView', 'incomeView', 'moreView'].forEach(id => $(id).classList.add('hidden'));
         ['mobilePricesModal', 'mobileDataModal'].forEach(id => { $(id).classList.add('hidden'); $(id).classList.remove('flex'); });
-        const views = { calendar: ['calendarView', 'navCal'], bookings: ['bookingsView', 'navBookings'], add: ['sidebarPanel', 'navAdd'], more: ['moreView', 'navMore'] };
+        const views = { calendar: ['calendarView', 'navCal'], bookings: ['bookingsView', 'navBookings'], add: ['sidebarPanel', 'navAdd'], income: ['incomeView', 'navIncome'], more: ['moreView', 'navMore'] };
         if (views[view]) {
             const [panel, nav] = views[view]; $(panel).classList.remove('hidden'); $(nav).classList.add('is-active'); $(nav).setAttribute?.('aria-current', 'page'); state.currentView = view;
         }
         else if (view === 'prices') { renderPricesList('mobilePricesList'); $('mobilePricesModal').classList.remove('hidden'); $('mobilePricesModal').classList.add('flex'); $('navMore').classList.add('is-active'); }
         else if (view === 'data') { $('mobileDataModal').classList.remove('hidden'); $('mobileDataModal').classList.add('flex'); $('navMore').classList.add('is-active'); }
         if (view === 'bookings') renderBookingsList();
+        if (view === 'income') renderIncome();
     };
     window.startNewBooking = () => { if (!saving) { resetForm(); clearError(); toggleMobileView('add'); } };
     function createDiv(cls) { const div = document.createElement('div'); div.className = cls; return div; }
@@ -595,7 +868,7 @@
         touchStart = null;
     }, { passive: true });
     window.refreshCalculator = () => {
-        if (saving) { showError('Дождитесь подтверждения сохранения, затем обновите калькулятор.'); return; }
+        if (saving || backupReading) { showError('Дождитесь окончания сохранения или чтения копии, затем обновите калькулятор.'); return; }
         if (refreshing) return;
         if (!online) { showError('Нет связи. Подключитесь к интернету и повторите обновление.'); return; }
         const hasDraft = bookingDraftFingerprint() !== bookingDraftBaseline || advanceDirty ||
@@ -613,7 +886,7 @@
     };
     window.addEventListener('beforeunload', event => { if (saving) { event.preventDefault(); event.returnValue = ''; } });
     window.logout = () => {
-        if (saving) { showError('Дождитесь подтверждения сохранения перед выходом.'); return; }
+        if (saving || backupReading) { showError('Дождитесь окончания сохранения или чтения копии перед выходом.'); return; }
         if (preview) { showError('Это демонстрационный режим. Вход в рабочую базу здесь отключён.'); return; }
         if (confirm('Выйти из системы?')) auth.signOut().catch(showError);
     };
@@ -623,7 +896,9 @@
         $('loginScreen').classList.add('hidden'); $('appContainer').classList.remove('hidden'); $('previewBanner').classList.remove('hidden');
         adapter = window.createScaleaPreviewStore(D, { data: receiveData, connected: receiveConnection, error: receiveError });
         $('previewSecond').onclick = () => window.open('preview.html', '_blank', 'noopener');
+        setupBackup('synthetic-preview');
         $('previewConnection').onclick = () => { const connected = adapter.toggleConnection(); $('previewConnection').textContent = connected ? 'Проверить без связи' : 'Восстановить связь'; };
+        $('previewAccess').onclick = () => { const permitted = adapter.toggleAccess(); $('previewAccess').textContent = permitted ? 'Проверить ошибку доступа' : 'Восстановить доступ'; };
     } else {
         try {
             firebase.initializeApp(firebaseConfig);
@@ -643,7 +918,8 @@
             }
             setAuthBusy(false);
             auth.onAuthStateChanged(user => {
-                generation++;
+                generation++; authUid = user?.uid || null; connectionEpoch++; backupReading = false; awaitingSubscription = false; importSequence++;
+                $('fileInputDesktop').value = ''; $('fileInputMobile').value = '';
                 if (adapter) adapter.dispose();
                 adapter = null; loaded = false; online = false; saving = false; readError = false; writeError = false;
                 state.data = { bookings: [] }; state.selectedBooking = null; resetForm(); clearError();
@@ -651,6 +927,7 @@
                 recoveryStatus?.classList.add('hidden');
                 $('loginScreen').classList.toggle('hidden', Boolean(user)); $('appContainer').classList.toggle('hidden', !user);
                 if (user) adapter = firebaseAdapter(generation);
+                setupBackup(user?.uid || null);
             });
             $('loginForm').onsubmit = async event => {
                 event.preventDefault();
