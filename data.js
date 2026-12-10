@@ -86,17 +86,55 @@
 
     function isCents(value) { return Number.isSafeInteger(value) && value >= 0; }
 
-    function quoteStay(start, end) {
-        const nights = getNights(start, end);
-        // Checkout on 1 January is allowed: every paid night must belong to 2027.
-        if (start < '2027-01-01' || end > '2028-01-01') fail('UNSUPPORTED_YEAR', 'Согласованные тарифы действуют на ночи 2027 года.');
-        const nightlyRates = [];
+    // Firebase-safe named month keys; a version marker preserves even an
+    // intentionally empty year (RTDB drops empty objects and null children).
+    const monthKey = month => 'm' + String(month).padStart(2, '0');
+    function tariffYear(year) {
+        if (!Number.isInteger(year) || year < 2027 || year > 9999) fail('INVALID_TARIFF', 'Укажите год от 2027 до 9999.');
+        return String(year);
+    }
+    function validateTariffRecord(record) {
+        if (!isObject(record) || record.version !== 1 || Object.keys(record).some(key =>
+            key !== 'version' && (!/^m(?:0[1-9]|1[0-2])$/.test(key) || !isCents(record[key]) || record[key] <= 0))) {
+            fail('INVALID_TARIFF', 'В таблице тарифов обнаружены неверные значения.');
+        }
+        return record;
+    }
+    function getYearTariffs(data, year) {
+        const key = tariffYear(year), record = data?.tariffsByYear?.[key];
+        if (record !== undefined) {
+            validateTariffRecord(record);
+            return Array.from({length:12}, (_, i) => record[monthKey(i+1)] ?? null);
+        }
+        return year === 2027 ? DIRECT_RATES_2027.map(rate => rate * 100) : Array(12).fill(null);
+    }
+    function tariffRecord(values) {
+        if (!Array.isArray(values) || values.length !== 12) fail('INVALID_TARIFF', 'Нужно 12 полей тарифа.');
+        const record = {version:1};
+        values.forEach((value, i) => {
+            if (typeof value !== 'string') fail('INVALID_TARIFF', 'Неверный тариф.');
+            if (value.trim()) {
+                try { record[monthKey(i+1)] = euroCents(value, 'INVALID_TARIFF', monthNames[i]); }
+                catch (error) { error.month = i+1; throw error; }
+            }
+        });
+        return record;
+    }
+    function quoteStay(start, end, data = {}) {
+        const nights = getNights(start, end), nightlyRates = [];
+        const years = new Map();
         let totalCents = 0;
         for (let day = dateMillis(start); day < dateMillis(end); day += DAY_MS) {
-            const date = new Date(day);
-            const cents = DIRECT_RATES_2027[date.getUTCMonth()] * 100;
-            nightlyRates.push({ date: dateString(date), cents });
+            const date = new Date(day), year = date.getUTCFullYear(), month = date.getUTCMonth();
+            if (!years.has(year)) years.set(year, year < 2027 ? Array(12).fill(null) : getYearTariffs(data, year));
+            const cents = years.get(year)[month];
+            if (cents == null) {
+                const error = new DataError('UNSUPPORTED_YEAR', 'Не задан тариф: ' + monthNames[month] + ' ' + year + '.');
+                error.year = year; error.month = month+1; throw error;
+            }
             totalCents += cents;
+            if (!isCents(totalCents)) fail('INVALID_PRICE', 'Сумма бронирования слишком велика.');
+            nightlyRates.push({ date: dateString(date), cents });
         }
         return { nights, totalCents, nightlyRates, averagePrice: Math.round(totalCents / nights) / 100 };
     }
@@ -134,14 +172,18 @@
         if (hasOwn(booking, 'inquirySource') && !inquirySources.includes(booking.inquirySource)) fail('INVALID_BOOKING_DETAILS', 'Неизвестный источник обращения.');
     }
 
-    function buildBooking(input) {
+    function buildBooking(input, data = {}) {
         if (!isObject(input)) fail('INVALID_BOOKING', 'Неверные данные бронирования.');
         const nights = getNights(input.checkIn, input.checkOut);
-        const price = readPrice(input.price);
-        let matchingQuote = null;
-        if (isObject(input.quote)) {
+        const mode = input.pricingMode;
+        if (mode !== undefined && !['tariff','manual','free'].includes(mode)) fail('INVALID_PRICE', 'Неверный режим цены.');
+        const price = mode === 'free' ? 0 : mode === 'tariff' ? quoteStay(input.checkIn, input.checkOut, data).averagePrice :
+            mode === 'manual' ? euroCents(String(input.price ?? ''), 'INVALID_PRICE', 'Своя цена') / 100 : readPrice(input.price);
+        let matchingQuote = mode === 'tariff' ? quoteStay(input.checkIn, input.checkOut, data) : null;
+        if (mode === 'tariff' && input.quote && !equal(input.quote, matchingQuote)) fail('TARIFF_CHANGED', 'Тарифы изменились. Проверьте новый расчёт.');
+        if (mode === undefined && isObject(input.quote)) {
             try {
-                const expected = quoteStay(input.checkIn, input.checkOut);
+                const expected = quoteStay(input.checkIn, input.checkOut, data);
                 if (price === expected.averagePrice && input.quote.nights === expected.nights &&
                     input.quote.totalCents === expected.totalCents && input.quote.averagePrice === expected.averagePrice &&
                     equal(input.quote.nightlyRates, expected.nightlyRates)) matchingQuote = expected;
@@ -151,7 +193,7 @@
         }
         const cents = priceToCents(price);
         if (!matchingQuote && price !== cents / 100) fail('INVALID_PRICE', 'Укажите цену за ночь не более чем с двумя знаками после запятой.');
-        if (cents <= 0) fail('INVALID_PRICE', 'Минимальная цена за ночь — один цент.');
+        if (cents <= 0 && mode !== 'free') fail('INVALID_PRICE', 'Минимальная цена за ночь — один цент.');
         const nightlyRates = matchingQuote ? matchingQuote.nightlyRates : Array.from({ length: nights }, (_, i) => ({ date: addDays(input.checkIn, i), cents }));
         const totalCents = matchingQuote ? matchingQuote.totalCents : cents * nights;
         if (!isCents(totalCents)) fail('INVALID_PRICE', 'Сумма бронирования слишком велика.');
@@ -168,13 +210,14 @@
             nightlyRates,
             createdAt: input.createdAt === undefined ? new Date().toISOString() : input.createdAt
         };
+        if (mode !== undefined) booking.pricingMode = mode;
         if (input.advancePayment !== undefined) booking.advancePayment = copy(input.advancePayment);
         applyOptionalDetails(input, booking);
         validateBooking(booking);
         return booking;
     }
 
-    function buildBookingEdit(input, original) {
+    function buildBookingEdit(input, original, data = {}) {
         if (!isObject(input) || !isObject(original)) fail('INVALID_BOOKING', 'Неверные данные редактирования бронирования.');
         validateBooking(original);
         const booking = copy(original);
@@ -194,15 +237,19 @@
         let quote = null;
         if (explicitTotal && isObject(input.quote)) {
             try {
-                const expected = quoteStay(booking.checkIn, booking.checkOut);
+                const expected = quoteStay(booking.checkIn, booking.checkOut, data);
                 if (totalCents === expected.totalCents && equal(input.quote, expected)) quote = expected;
+                else if (input.recalculate) fail('TARIFF_CHANGED', 'Тарифы изменились. Проверьте новый расчёт.');
             } catch (error) {
-                if (!(error instanceof DataError) || error.code !== 'UNSUPPORTED_YEAR') throw error;
+                if (input.recalculate || !(error instanceof DataError) || error.code !== 'UNSUPPORTED_YEAR') throw error;
             }
         }
         if (quote || totalCents !== previousTotal || (explicitTotal && totalCents === 0) || booking.checkIn !== original.checkIn || booking.checkOut !== original.checkOut) {
             booking.totalCents = totalCents;
             booking.price = Math.round(totalCents / nights) / 100;
+            if (quote) booking.pricingMode = 'tariff';
+            else if (totalCents === 0) booking.pricingMode = 'free';
+            else if (totalCents !== previousTotal || booking.checkIn !== original.checkIn || booking.checkOut !== original.checkOut) booking.pricingMode = 'agreed';
             const base = Math.floor(totalCents / nights), extra = totalCents % nights;
             booking.nightlyRates = quote ? copy(quote.nightlyRates) : Array.from({ length: nights }, (_, index) => ({ date: addDays(booking.checkIn, index), cents: base + (index < extra ? 1 : 0) }));
         }
@@ -398,8 +445,10 @@
         dateMillis(date);
         if (date < booking.checkIn || date >= booking.checkOut) return 0;
         if (Array.isArray(booking.nightlyRates)) {
-            const rate = booking.nightlyRates.find(item => item && item.date === date && isCents(item.cents));
-            if (rate) return rate.cents;
+            const index = (dateMillis(date) - dateMillis(booking.checkIn)) / DAY_MS;
+            const rate = booking.nightlyRates[index];
+            if (rate && rate.date !== date) fail('INVALID_BOOKING','Неверная дата ночной ставки.');
+            if (rate && isCents(rate.cents)) return rate.cents;
         }
         // Older records only retain an average nightly price. Allocate their
         // preserved agreed total, rather than multiplying that rounded average
@@ -410,10 +459,58 @@
         return Math.floor(totalCents / nights) + (index < totalCents % nights ? 1 : 0);
     }
 
+    function breakdown(booking) {
+        const nights = getNights(booking.checkIn, booking.checkOut);
+        const groups = new Map();
+        for (let i=0; i<nights; i++) {
+            const date = addDays(booking.checkIn,i), month = date.slice(0,7), rateCents = getNightCents(booking,date);
+            const key = month + ':' + rateCents;
+            if (!groups.has(key)) groups.set(key,{month,nightCount:0,rateCents,subtotalCents:0});
+            const row = groups.get(key);
+            row.nightCount++; row.subtotalCents += rateCents;
+        }
+        const totalCents = getBookingTotalCents(booking);
+        if ([...groups.values()].reduce((sum,row)=>sum+row.subtotalCents,0)!==totalCents) fail('INVALID_BOOKING','Разбивка не совпадает с согласованным итогом.');
+        return { nights, totalCents, groups:[...groups.values()] };
+    }
+    const dateLabel = date => date.split('-').reverse().join('.');
+    const monthLabel = month => monthNames[Number(month.slice(5))-1] + ' ' + month.slice(0,4);
+    function guestText(booking, includePayments = true) {
+        const b=breakdown(booking), payment=getPaymentSummary(booking), advance=getAdvancePayment(booking);
+        const lines=[`Проживание ${dateLabel(booking.checkIn)} – ${dateLabel(booking.checkOut)} · ${b.nights} ${b.nights%10===1 && b.nights%100!==11?'ночь':[2,3,4].includes(b.nights%10) && ![12,13,14].includes(b.nights%100)?'ночи':'ночей'}`,
+            ...b.groups.map(g=>`${monthLabel(g.month)}: ${g.nightCount} × ${formatMoney(g.rateCents)} = ${formatMoney(g.subtotalCents)}`),
+            `Итого за квартиру: ${formatMoney(b.totalCents)}. Уборка и электричество включены.`];
+        if (b.totalCents===0) lines.push('Бесплатное проживание.');
+        else if (!includePayments) return lines.join('\n');
+        else if (advance.status==='received' && advance.amountCents===null) {
+            lines.push('Залог получен, сумма неизвестна.');
+            if (payment.recordedCents>0) lines.push('Другие подтверждённые оплаты: '+formatMoney(payment.recordedCents)+'.');
+            if(payment.entries.some(entry=>!entry.receivedOn)) lines.push('Дата получения части оплаты не указана.');
+        } else if (payment.known) {
+            if (advance.status==='not_received' && payment.recordedCents===0) lines.push('Залог не получен.');
+            else if (payment.recordedCents>0) lines.push('Получено: '+formatMoney(payment.recordedCents)+'.');
+            if (advance.status==='received' && advance.amountCents!==null) lines.push('В том числе залог: '+formatMoney(advance.amountCents)+'.');
+            if ((advance.status==='received' && advance.amountCents!==null && !advance.receivedOn) || payment.entries.some(entry=>!entry.receivedOn)) lines.push('Дата получения не указана для части или всей оплаты.');
+            lines.push('Осталось оплатить: '+formatMoney(payment.remainingCents)+'.');
+        } else if (payment.recordedCents>0) {
+            lines.push('Подтверждённые оплаты: '+formatMoney(payment.recordedCents)+'.');
+            if(payment.entries.some(entry=>!entry.receivedOn)) lines.push('Дата получения части оплаты не указана.');
+        }
+        return lines.join('\n');
+    }
+
     function formatMoney(cents) {
         if (typeof cents !== 'number' || !Number.isFinite(cents)) fail('INVALID_PRICE', 'Неверная денежная сумма.');
         const rounded = Math.sign(cents) * Math.round(Math.abs(cents));
         return new Intl.NumberFormat('ru-RU', { minimumFractionDigits: rounded % 100 === 0 ? 0 : 2, maximumFractionDigits: 2 }).format(rounded / 100) + ' €';
+    }
+
+    function validateTariffsByYear(tables) {
+        if (!isObject(tables)) fail('INVALID_TARIFF', 'Повреждена таблица годовых тарифов.');
+        for (const year of Object.keys(tables)) {
+            if (!/^\d{4}$/.test(year)) fail('INVALID_TARIFF', 'Неверный год тарифа.');
+            tariffYear(Number(year)); validateTariffRecord(tables[year]);
+        }
     }
 
     function normalizeData(raw) {
@@ -422,6 +519,7 @@
         const data = copy(raw);
         if (!hasOwn(data, 'bookings')) data.bookings = [];
         validateBookings(data.bookings);
+        if (hasOwn(data, 'tariffsByYear')) validateTariffsByYear(data.tariffsByYear);
         if (hasOwn(data, 'deletedBookingIds')) {
             if (!isObject(data.deletedBookingIds)) fail('INVALID_DATA', 'Список удалённых бронирований повреждён.');
             Object.keys(data.deletedBookingIds).forEach(id => {
@@ -434,12 +532,6 @@
     }
 
     function overlaps(a, b) { return a.checkIn < b.checkOut && a.checkOut > b.checkIn; }
-
-    function bookingDetails(booking) {
-        const details = copy(booking);
-        financialFields.forEach(key => { delete details[key]; });
-        return details;
-    }
 
     function findActiveBooking(data, id) {
         validateId(id);
@@ -456,7 +548,83 @@
         bookings.forEach((booking, i) => {
             if (bookings.slice(0, i).some(other => overlaps(booking, other))) fail('OVERLAP', 'В файле пересекаются даты бронирований.');
         });
-        return { bookings };
+        const prepared = { bookings };
+        if (hasOwn(parsed, 'tariffsByYear')) {
+            validateTariffsByYear(parsed.tariffsByYear);
+            prepared.tariffsByYear = copy(parsed.tariffsByYear);
+        }
+        return prepared;
+    }
+
+    const stayFields = ['checkIn','checkOut','price','totalCents','nightlyRates','pricingMode'];
+    function stayPiece(booking) { return Object.fromEntries(stayFields.filter(key=>hasOwn(booking,key)).map(key=>[key,booking[key]])); }
+    function singleton(booking,key) { return hasOwn(booking,key) ? {[key]:booking[key]} : {}; }
+    function applyPiece(booking,keys,piece) {
+        keys.forEach(key=>{ delete booking[key]; if (hasOwn(piece,key)) booking[key]=copy(piece[key]); });
+    }
+    function mergeDetails(current, operation, choice, force = false) {
+        const base=operation.expectedBooking, mine=operation.booking;
+        if (!isObject(mine)||mine.id!==operation.id||!isObject(base)||base.id!==operation.id) fail('INVALID_BOOKING','Неверные данные редактирования бронирования.');
+        const result=copy(current), conflicts=[];
+        const keys=[...new Set([...Object.keys(base),...Object.keys(mine)])].filter(key=>!stayFields.includes(key)&&!financialFields.includes(key)&&key!=='id');
+        const groups=[{name:'stay',keys:stayFields,get:stayPiece},...keys.map(key=>({name:key,keys:[key],get:b=>singleton(b,key)}))];
+        for (const group of groups) {
+            const before=group.get(base), local=group.get(mine), remote=group.get(current);
+            if (equal(local,before)) continue;
+            const different=!equal(remote,before)&&!equal(remote,local);
+            if (different || force) conflicts.push(group.name);
+            if ((!different&&!force)||choice==='draft') applyPiece(result,group.keys,local);
+        }
+        return {booking:result,conflicts};
+    }
+    function proposed(data, current, operation, choice, force=false) {
+        let booking, conflicts;
+        if (operation.type==='updateBooking') ({booking,conflicts}=mergeDetails(current,operation,choice,force));
+        else if (operation.type==='advancePayment') {
+            const currentPayment=hasOwn(current,'advancePayment')?current.advancePayment:null;
+            const mine=copy(operation.advancePayment);
+            const conflict=!equal(currentPayment,mine)&&!equal(currentPayment,operation.expectedAdvancePayment);
+            conflicts=conflict||force?['advancePayment']:[];
+            booking=copy(current);
+            if ((!conflict&&!force)||choice==='draft') booking.advancePayment=mine;
+        } else fail('INVALID_DATA','Неверный тип разрешения конфликта.');
+        return {booking,conflicts};
+    }
+    function verifyProposed(data, booking, operation, choice) {
+        validateBooking(booking);
+        if (operation.type==='updateBooking' && data.bookings.some(other=>other.id!==booking.id&&overlaps(booking,other))) fail('OVERLAP','На эти даты уже есть бронирование.');
+        if (operation.expectedTariffQuote && !equal(stayPiece(booking),stayPiece(findActiveBooking(data,booking.id)))) {
+            if (!equal(quoteStay(booking.checkIn,booking.checkOut,data),operation.expectedTariffQuote)) fail('TARIFF_CHANGED','Тарифы изменились. Пересчитайте бронь.');
+        }
+        return booking;
+    }
+    function bookingConflict(data,current,operation,force=false) {
+        const fields=proposed(data,current,operation,undefined,force).conflicts;
+        const info={ currentBooking:copy(current), fields, force };
+        for (const choice of ['server','draft']) {
+            const alternative=proposed(data,current,operation,choice,force).booking;
+            info[choice]=alternative;
+            try { verifyProposed(data,alternative,operation,choice); }
+            catch(error) { info[choice+'Error']=error.message; }
+        }
+        const error=new DataError('RECORD_CHANGED','Бронь изменилась на другом устройстве. Выберите версию.');
+        error.conflict=info; throw error;
+    }
+    function applyBookingChange(data,operation,choice,expectedCurrent,force=false) {
+        const current=findActiveBooking(data,operation.id);
+        if (expectedCurrent && !equal(current,expectedCurrent)) {
+            const chosen=proposed(data,expectedCurrent,operation,choice,force).booking;
+            if (equal(current,chosen)) return;
+            bookingConflict(data,current,operation,true);
+        }
+        const result=proposed(data,current,operation,choice,force);
+        if (!choice&&result.conflicts.length) bookingConflict(data,current,operation);
+        const booking=verifyProposed(data,result.booking,operation,choice);
+        data.bookings[data.bookings.findIndex(record=>record.id===operation.id)]=booking;
+    }
+    function conflictResolution(operation,conflict,choice) {
+        if (!['server','draft'].includes(choice)||!conflict?.currentBooking) fail('INVALID_DATA','Сначала выберите версию.');
+        return {type:'resolveConflict',id:operation.id,original:copy(operation),expectedCurrent:copy(conflict.currentBooking),choice,force:conflict.force===true};
     }
 
     // Apply an intention to the latest transaction snapshot. Never replace a
@@ -474,9 +642,27 @@
                     if (!equal(existing, booking)) fail('ID_CONFLICT', 'Бронь с таким идентификатором уже содержит другие данные.');
                     return;
                 }
+                if (operation.type==='add' && operation.expectedTariffQuote && !equal(quoteStay(booking.checkIn,booking.checkOut,data),operation.expectedTariffQuote)) fail('TARIFF_CHANGED','Тарифы изменились. Пересчитайте бронь.');
                 if (data.bookings.some(other => overlaps(booking, other))) fail('OVERLAP', 'На эти даты уже есть бронирование.');
                 data.bookings.push(booking);
             });
+            // Optional, explicit restore of saved year tables. Never replace a
+            // differing confirmed table (including a deliberately empty one).
+            // An implicit 2027 default is not a stored table. As with bookings,
+            // a conflict aborts the entire transaction, not just one year.
+            if (operation.type === 'import' && hasOwn(operation, 'tariffsByYear')) {
+                const tables = operation.tariffsByYear;
+                validateTariffsByYear(tables);
+                for (const [year, record] of Object.entries(tables)) {
+                    if (hasOwn(data.tariffsByYear || {}, year)) {
+                        if (!equal(data.tariffsByYear[year], record)) {
+                            fail('TARIFF_IMPORT_CONFLICT', 'Тарифы уже заданы для ' + year + ' года. Восстановление отменено.');
+                        }
+                    } else {
+                        data.tariffsByYear = {...(data.tariffsByYear || {}), [year]: copy(record)};
+                    }
+                }
+            }
         } else if (operation.type === 'delete') {
             validateId(operation.id);
             const index = data.bookings.findIndex(booking => booking.id === operation.id);
@@ -484,30 +670,22 @@
             if (!operation.expectedBooking || !equal(data.bookings[index], operation.expectedBooking)) fail('RECORD_CHANGED', 'Бронь изменилась на другом устройстве. Откройте карточку заново.');
             data.bookings.splice(index, 1);
             data.deletedBookingIds = Object.assign({}, data.deletedBookingIds || {}, { [operation.id]: true });
-        } else if (operation.type === 'advancePayment') {
-            const booking = findActiveBooking(data, operation.id);
-            const payment = copy(operation.advancePayment);
-            validateAdvancePayment(payment, booking);
-            const currentPayment = hasOwn(booking, 'advancePayment') ? booking.advancePayment : null;
-            // A retry after an acknowledged update is harmless. Different changes
-            // from a stale phone must be reviewed instead of overwriting each other.
-            if (equal(currentPayment, payment)) return data;
-            if (!equal(currentPayment, operation.expectedAdvancePayment)) fail('RECORD_CHANGED', 'Предоплата изменилась на другом устройстве. Откройте карточку заново.');
-            booking.advancePayment = payment;
-            validateBooking(booking);
-        } else if (operation.type === 'updateBooking') {
-            const currentBooking = findActiveBooking(data, operation.id);
-            if (!isObject(operation.booking) || operation.booking.id !== operation.id || !isObject(operation.expectedBooking)) fail('INVALID_BOOKING', 'Неверные данные редактирования бронирования.');
-            const booking = copy(operation.booking);
-            const currentDetails = bookingDetails(currentBooking);
-            if (!equal(currentDetails, bookingDetails(operation.expectedBooking)) && !equal(currentDetails, bookingDetails(booking))) fail('RECORD_CHANGED', 'Детали бронирования изменились на другом устройстве. Откройте карточку заново.');
-            financialFields.forEach(key => {
-                delete booking[key];
-                if (hasOwn(currentBooking, key)) booking[key] = copy(currentBooking[key]);
-            });
-            validateBooking(booking);
-            if (data.bookings.some(other => other.id !== operation.id && overlaps(booking, other))) fail('OVERLAP', 'На эти даты уже есть бронирование.');
-            data.bookings[data.bookings.findIndex(record => record.id === operation.id)] = booking;
+        } else if (operation.type==='setTariffs') {
+            const key=tariffYear(operation.year), record=copy(operation.record);
+            validateTariffRecord(record);
+            const desired=Array.from({length:12},(_,i)=>record[monthKey(i+1)]??null);
+            const current=getYearTariffs(data,operation.year);
+            if (equal(current,desired)) return data;
+            if (!equal(current,operation.expected)) fail('TARIFF_CHANGED','Тарифы этого года уже изменились. Обновите данные и повторите.');
+            data.tariffsByYear={...(data.tariffsByYear||{}),[key]:record};
+        } else if (operation.type==='advancePayment'||operation.type==='updateBooking') {
+            applyBookingChange(data,operation);
+        } else if (operation.type==='resolveConflict') {
+            if (!operation.original || operation.original.id!==operation.id || !['updateBooking','advancePayment'].includes(operation.original.type) ||
+                !isObject(operation.expectedCurrent) || !['server','draft'].includes(operation.choice)) fail('INVALID_DATA','Неверное разрешение конфликта.');
+            // Idempotent if the originally selected result is already stored;
+            // otherwise never overwrite a fresh change after the comparison.
+            applyBookingChange(data,operation.original,operation.choice,operation.expectedCurrent,operation.force===true);
         } else if (operation.type === 'addPayment') {
             const booking = findActiveBooking(data, operation.id);
             const payment = copy(operation.payment);
@@ -539,7 +717,8 @@
 
     return Object.freeze({
         DIRECT_RATES_2027, monthNames, DataError,
-        getNights, addDays, todayStr, quoteStay, buildBooking, buildBookingEdit,
+        getNights, addDays, todayStr, quoteStay, getYearTariffs, tariffRecord, buildBooking, buildBookingEdit,
+        breakdown, guestText, monthLabel, conflictResolution,
         getBookingTotalCents, getNightCents, formatMoney, buildAdvancePayment, getAdvancePayment,
         buildPayment, getPaymentSummary,
         normalizeData, prepareImport, reduceOperation,

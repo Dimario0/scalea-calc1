@@ -1,7 +1,7 @@
 /* Isolated browser demo. It never loads or calls Firebase. */
 window.createScaleaPreviewStore = (D, handlers) => {
     'use strict';
-    const key = 'scaleastay-calc-preview-v4-income';
+    const key = 'scaleastay-calc-preview-product-r4-20261209-owner1';
     let connected = true, denied = false;
     let cache = null;
     function seed() {

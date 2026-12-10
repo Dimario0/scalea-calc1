@@ -575,3 +575,33 @@ test('R3 handle without directory enumeration cannot prove absence when both fil
     assert.equal(f.current.lastError.code,'backup/mismatch');assert.equal(f.current.pendingCompletion,null);
     await oldPairIntact(state);
 });
+
+test('Owner release: verified daily snapshot with new rates restores exact bookings, year markers and cents; ordinary legacy file still merges',async t=>{
+    const f=await fixture(t), now=f.makeController();
+    const extended=clone(synthetic);
+    extended.tariffsByYear={'2028':{version:1,m01:9000},'2029':{version:1}};
+    f.update(extended);assert.equal(await now.choose(f.folder),true);
+    const snap=f.current.lastSuccess;
+    const files=await Promise.all([snap.filename,snap.proofFilename].map(async name=>await (await f.folder.getFileHandle(name)).getFile()));
+    const prepared=await B.prepareRecoveryFiles(files);
+    const restored=D.reduceOperation({bookings:[]},{type:'import',...prepared});
+    assert.deepEqual(restored.bookings,extended.bookings);assert.deepEqual(restored.tariffsByYear,extended.tariffsByYear);
+    assert.equal(D.quoteStay('2027-12-31','2028-01-03',restored).totalCents,24000);
+    const original=JSON.stringify(synthetic);
+    const legacy=await B.prepareRecoveryFiles([{name:'legacy.json',size:Buffer.byteLength(original),text:async()=>original}]);
+    assert.deepEqual(legacy,{bookings:synthetic.bookings});
+    assert.deepEqual(D.reduceOperation(restored,{type:'import',...legacy}),restored);
+    const reexport=B.makeExport(restored,new Date('2027-01-10T12:00:00Z'),'demo',false,true);
+    const reimport=D.prepareImport(JSON.parse(JSON.stringify(reexport)));
+    assert.deepEqual(D.reduceOperation({bookings:[]},{type:'import',...reimport}),restored);
+    const file=path.join(__dirname,'app.test.cjs');
+    const harness=(await fs.readFile(file,'utf8')).split('function refreshDraft(')[0];
+    const World=new Function('require','__dirname',harness+'\nreturn World;')(require('node:module').createRequire(file),__dirname);
+    const w=new World(),c=w.client('restore-verified-r4'),input=c.get('fileInputMobile');
+    c.get('restoreTariffs').checked=true;input.files=await filesFor(f.folder,snap);
+    const importing=c.context.uploadBackup(input);
+    for(let i=0;i<200&&!w.pending.length;i++)await new Promise(r=>setTimeout(r,2));
+    assert.equal(w.pending.length,1);w.commit(c);await importing;
+    assert.deepEqual(w.data,restored);assert.equal(c.get('restoreTariffs').checked,false);
+    t.diagnostic('verified pair bytes='+snap.bytes+'; tariffs='+JSON.stringify(restored.tariffsByYear)+'; bookings='+restored.bookings.length);
+});

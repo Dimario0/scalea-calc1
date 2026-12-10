@@ -13,9 +13,10 @@
     let backupCoordinator = null, backupReading = false, backupTimer = null, backupServerGetInFlight = null, connectionEpoch = 0, pickerOpen = false, pendingBackupWake = false;
     let awaitingSubscription = false, importSequence = 0;
     let incomeRenderedDay = null;
+    let draftValid=false, draftOverlap=false, missingTariff=null, tariffDraft=null, tariffReturn='more', conflictDraft=null, conflictFocus=null, newBookingAttempt=null;
     let incomeSelection = { year: (preview ? state.currentDate : initialDate).getFullYear(), month: (preview ? state.currentDate : initialDate).getMonth() + 1 };
     const checkInInput = $('checkIn'), checkOutInput = $('checkOut'), priceInput = $('price');
-    const bookingDraftFields = ['guestName', 'guestPhone', 'guestNotes', 'checkIn', 'checkOut', 'price', 'agreedTotal', 'guestCount', 'arrivalTime', 'departureTime', 'cleaningStatus', 'inquirySource', 'depositStatus', 'depositAmount', 'depositDate'];
+    const bookingDraftFields = ['guestName', 'guestPhone', 'guestNotes', 'checkIn', 'checkOut', 'price', 'pricingMode', 'agreedTotal', 'guestCount', 'arrivalTime', 'departureTime', 'cleaningStatus', 'inquirySource', 'depositStatus', 'depositAmount', 'depositDate'];
     const bookingDraftFingerprint = () => JSON.stringify({ fields: bookingDraftFields.map(id => String($(id).value ?? '')), quote: activeQuote });
     let bookingDraftBaseline = bookingDraftFingerprint();
     const errors = {
@@ -38,12 +39,16 @@
         DUPLICATE_ID: 'В календаре или файле есть повторяющиеся номера броней. Изменения отменены.',
         ID_CONFLICT: 'Бронь с таким номером уже существует с другими данными. Импорт отменён.',
         OVERLAP: 'Эти даты уже заняты. Календарь мог обновиться с другого телефона. Выберите другие даты.',
-        RECORD_CHANGED: 'Эта бронь изменилась на другом устройстве. Откройте её карточку заново.',
+        RECORD_CHANGED: 'Эта бронь изменилась на другом устройстве. Сверьте актуальную версию.',
         DELETED_BOOKING: 'Эта бронь уже удалена. Изменения отменены, чтобы не восстановить её случайно.',
-        UNSUPPORTED_YEAR: 'Автоматические цены заданы только для ночей 2027 года. Укажите цену вручную.'
+        UNSUPPORTED_YEAR: 'Не задан тариф для одной из ночей.',
+        INVALID_TARIFF: 'Проверьте год и ставки: положительная цена, до двух знаков после запятой.',
+        TARIFF_CHANGED: 'Тарифы изменились на другом устройстве. Проверьте актуальный расчёт и повторите.',
+        TARIFF_IMPORT_CONFLICT: 'В копии и календаре различаются тарифы уже заданного года. Весь импорт отменён. Можно выбрать импорт только броней.'
     };
     function messageFor(error) {
         const code = error?.code;
+        if ((code==='UNSUPPORTED_YEAR'||code==='INVALID_TARIFF'||code==='TARIFF_IMPORT_CONFLICT') && error?.message) return error.message;
         if (errors[code]) return errors[code];
         if (/permission|denied/i.test(String(code || error?.message || ''))) return 'Сервер не разрешил сохранить изменения. Введённые данные оставлены в форме.';
         return 'Не удалось подтвердить сохранение. Проверьте соединение и повторите действие. Введённые данные сохранены в форме.';
@@ -101,6 +106,8 @@
         $('paymentEditor').disabled = !canWrite() || !payments || !payments.known || payments.fullyPaid;
         $('editBookingBtn').disabled = !canWrite();
         if (state.currentView === 'income') renderIncome();
+        updateDraftActions(); renderConflictControls();
+        if (tariffDraft) renderTariffControls();
     }
     function receiveData(raw, currentSubscription = false) {
         const externallyReady = !loaded || readError;
@@ -112,6 +119,8 @@
             if (firstLoad && !writeError) clearError();
             render();
             syncSelectedBooking();
+            if (state.currentView==='add' || state.editingBooking) calculateTotal();
+            if (tariffDraft && !tariffDirty() && !saving) loadTariffDraft(tariffDraft.year);
         } catch (error) {
             loaded = false; readError = true;
             showError(error);
@@ -151,7 +160,10 @@
             clearError();
             return true;
         } catch (error) {
-            if (currentGeneration === generation) { writeError = true; showError(error); }
+            if (currentGeneration === generation) {
+                writeError = true; showError(error);
+                if (error?.conflict) showConflict(operation.type==='resolveConflict'?operation.original:operation,error.conflict);
+            }
             return false;
         } finally {
             if (currentGeneration === generation) { saving = false; syncSelectedBooking(); renderSync(); }
@@ -262,24 +274,94 @@
         $('guestCount').value = ''; $('arrivalTime').value = ''; $('departureTime').value = '';
         $('cleaningStatus').value = 'unknown'; $('inquirySource').value = 'unknown'; $('agreedTotal').value = '';
         checkInInput.max = ''; checkOutInput.min = '';
-        activeQuote = null; priceInput.value = '0'; $('liveTotal').textContent = '0 €';
+        activeQuote = null; newBookingAttempt=null; draftValid=false; draftOverlap=false; missingTariff=null;
+        $('pricingMode').value='tariff'; priceInput.value=''; priceInput.readOnly=true; $('liveTotal').textContent='—';
+        $('draftBreakdown').textContent=''; $('draftPriceLabel').textContent=''; $('draftGuestText').value=''; $('draftQuoteError').textContent='';
+        $('draftIncludePayments').checked=false; $('draftCopyStatus').textContent=''; $('missingTariffBtn').classList.add('hidden'); updateDraftActions();
         $('depositStatus').value = 'unknown';
         refreshAdvanceForm('deposit', null);
-        $('quoteHint').textContent = 'Прямые цены 2027 · квартира целиком · до 4 гостей. Уборка и электричество включены.';
+        $('quoteHint').textContent = 'Квартира целиком · до 4 гостей. Уборка и электричество включены.';
         bookingDraftBaseline = bookingDraftFingerprint();
     }
     function quoteMatches() {
         return activeQuote && activeQuote.start === checkInInput.value && activeQuote.end === checkOutInput.value && Number(priceInput.value) === activeQuote.value.averagePrice;
     }
-    function calculateTotal() {
-        try {
-            const quote = quoteMatches() ? activeQuote.value : null;
-            const booking = state.editingBooking ? D.buildBookingEdit({ ...readBookingDetails(), total: $('agreedTotal').value, quote }, editingBase())
-                : D.buildBooking({ id: 'draft', checkIn: checkInInput.value, checkOut: checkOutInput.value, price: priceInput.value, quote, createdAt: 'draft' });
-            $('liveTotal').textContent = D.formatMoney(D.getBookingTotalCents(booking));
-            refreshAdvanceForm('deposit', booking);
-        } catch { $('liveTotal').textContent = '0 €'; refreshAdvanceForm('deposit', null); }
+    function pricingMode() { return $('pricingMode').value || 'tariff'; }
+    function buildDraft(id='draft',createdAt='draft') {
+        if (state.editingBooking) {
+            const quote=quoteMatches()?activeQuote.value:null;
+            return D.buildBookingEdit({...readBookingDetails(),total:$('agreedTotal').value,quote,recalculate:!!quote},editingBase(),state.data);
+        }
+        const mode=pricingMode();
+        let quote=null;
+        if (mode==='tariff') {
+            quote=D.quoteStay(checkInInput.value,checkOutInput.value,state.data);
+            activeQuote={start:checkInInput.value,end:checkOutInput.value,value:quote};
+            priceInput.value=quote.averagePrice;
+        } else activeQuote=null;
+        const booking=D.buildBooking({id,...readBookingDetails(),price:priceInput.value,pricingMode:mode,quote,createdAt},state.data);
+        booking.advancePayment=readAdvanceForm('deposit',booking);
+        return booking;
     }
+    function priceLabel(booking) {
+        if (D.getBookingTotalCents(booking)===0) return 'Бесплатное проживание';
+        return ({tariff:'По тарифам · сохранённые ставки',manual:'Своя цена за ночь',agreed:'Согласованная стоимость'})[booking.pricingMode] || 'Ранее согласованные индивидуальные ставки';
+    }
+    function breakdownHtml(booking) {
+        const parts=D.breakdown(booking);
+        return parts.groups.map(group=>`<div class="r4-night-row"><span>${escapeHtml(D.monthLabel(group.month))}: ${group.nightCount} × ${D.formatMoney(group.rateCents)}</span><strong>${D.formatMoney(group.subtotalCents)}</strong></div>`).join('');
+    }
+    function updateDraftActions() {
+        $('saveBookingBtn').disabled=!canWrite()||!draftValid||draftOverlap||!$('guestName').value.trim();
+        $('copyDraftGuestBtn').disabled=!draftValid;
+    }
+    function calculateTotal() {
+        draftValid=false; draftOverlap=false; missingTariff=null;
+        $('draftQuoteError').textContent=''; $('draftCopyStatus').textContent='';
+        $('missingTariffBtn').classList.add('hidden');
+        $('price').setAttribute('aria-invalid','false'); $('agreedTotal').setAttribute('aria-invalid','false');
+        try {
+            if (!checkInInput.value||!checkOutInput.value) throw new D.DataError('INVALID_DATES','Укажите даты заезда и выезда.');
+            const booking=buildDraft();
+            D.breakdown(booking); const text=D.guestText(booking,$('draftIncludePayments').checked===true);
+            $('liveTotal').textContent=D.formatMoney(D.getBookingTotalCents(booking));
+            $('draftBreakdown').innerHTML=breakdownHtml(booking);
+            $('draftPriceLabel').textContent=priceLabel(booking);
+            $('draftGuestText').value=text;
+            draftValid=true;
+            draftOverlap=state.data.bookings.some(other=>other.id!==state.editingBooking?.id&&booking.checkIn<other.checkOut&&booking.checkOut>other.checkIn);
+            if(draftOverlap) $('draftQuoteError').textContent=errors.OVERLAP;
+            if (!state.editingBooking) {
+                refreshAdvanceForm('deposit',booking);
+                $('quoteHint').textContent=pricingMode()==='tariff'?'Расчёт по тарифу начала каждой ночи. Цена за ночь показана в среднем; итог точный.':pricingMode()==='manual'?'Своя цена за ночь сохранится в этой брони.':'Бесплатное проживание — даты будут заняты.';
+            }
+        } catch (error) {
+            $('liveTotal').textContent='—'; $('draftBreakdown').innerHTML=''; $('draftPriceLabel').textContent=''; $('draftGuestText').value='';
+            $('draftQuoteError').textContent=error.code==='INVALID_DATES'?'Укажите заезд и выезд позже заезда.':messageFor(error);
+            if (error.code==='UNSUPPORTED_YEAR') {
+                if (!state.editingBooking && pricingMode()==='tariff') { priceInput.value=''; activeQuote=null; }
+                missingTariff=error.year>=2027?{year:error.year,month:error.month}:null;
+                $('quoteHint').textContent=error.message; $('missingTariffBtn').classList.toggle('hidden',!missingTariff);
+            }
+            if (error.code==='INVALID_PRICE'||error.code==='INVALID_TOTAL') $(state.editingBooking?'agreedTotal':'price').setAttribute('aria-invalid','true');
+            refreshAdvanceForm('deposit',null);
+        }
+        updateDraftActions();
+    }
+    async function copyGuest(textId,statusId) {
+        const field=$(textId), status=$(statusId), text=field.value;
+        if (!text) return;
+        try { await navigator.clipboard.writeText(text); status.textContent='✓ Скопировано'; }
+        catch { field.focus(); field.select?.(); status.textContent='Не удалось скопировать автоматически. Выделенный текст скопируйте вручную.'; }
+    }
+    $('copyDraftGuestBtn').onclick=()=>copyGuest('draftGuestText','draftCopyStatus');
+    $('copyCardGuestBtn').onclick=()=>copyGuest('cardGuestText','cardCopyStatus');
+    $('draftIncludePayments').addEventListener('change',calculateTotal);
+    $('cardIncludePayments').addEventListener('change',()=>{
+        if(state.selectedBooking) $('cardGuestText').value=D.guestText(state.selectedBooking,$('cardIncludePayments').checked===true);
+        $('cardCopyStatus').textContent='';
+    });
+    $('guestName').addEventListener('input', updateDraftActions);
     function readBookingDetails() {
         return {
             guest: $('guestName').value.trim() || 'Гость', phone: $('guestPhone').value.trim(), notes: $('guestNotes').value.trim(),
@@ -333,20 +415,7 @@
         const status = isComplimentaryStay(booking) ? 'unknown' : D.getAdvancePayment(booking).status;
         return 'font-bold rounded-xl p-3 mb-3 ' + (status === 'received' ? 'text-emerald-800 bg-emerald-50' : status === 'not_received' ? 'text-amber-900 bg-amber-50' : 'text-slate-600 bg-slate-50');
     }
-    function updateDatesFromTariffs() {
-        activeQuote = null;
-        if (!checkInInput.value || !checkOutInput.value || checkInInput.value >= checkOutInput.value) { calculateTotal(); return; }
-        try {
-            const quote = D.quoteStay(checkInInput.value, checkOutInput.value);
-            activeQuote = { start: checkInInput.value, end: checkOutInput.value, value: quote };
-            priceInput.value = quote.averagePrice;
-            $('quoteHint').textContent = 'Расчёт по нашим ценам 2027 за каждую ночь. Цена за ночь показана в среднем; итог точный. Можно указать свою цену.';
-        } catch (error) {
-            priceInput.value = '0';
-            $('quoteHint').textContent = messageFor(error);
-        }
-        calculateTotal();
-    }
+    function updateDatesFromTariffs() { activeQuote=null; calculateTotal(); }
     function handleDateLogic(field) {
         try {
             if (field === 'in' && checkInInput.value) {
@@ -363,15 +432,26 @@
     }
     checkInInput.addEventListener('change', () => handleDateLogic('in'));
     checkOutInput.addEventListener('change', () => handleDateLogic('out'));
-    priceInput.addEventListener('input', () => { activeQuote = null; $('quoteHint').textContent = 'Цена указана вручную и будет сохранена для этой брони.'; calculateTotal(); });
+    $('pricingMode').addEventListener('change', () => {
+        activeQuote=null; priceInput.readOnly=pricingMode()!=='manual';
+        priceInput.value=pricingMode()==='free'?'0':'';
+        calculateTotal();
+    });
+    priceInput.addEventListener('input', () => { $('pricingMode').value='manual'; priceInput.readOnly=false; activeQuote=null; calculateTotal(); });
+    $('missingTariffBtn').onclick=()=>{if(missingTariff) openTariffEditor(missingTariff.year,'add',missingTariff.month);};
     $('agreedTotal').addEventListener('input', () => { activeQuote = null; calculateTotal(); });
     $('recalculateBooking').onclick = () => {
         try {
-            const quote = D.quoteStay(checkInInput.value, checkOutInput.value);
+            const quote = D.quoteStay(checkInInput.value, checkOutInput.value,state.data);
+            const previous=$('agreedTotal').value;
             activeQuote = { start: checkInInput.value, end: checkOutInput.value, value: quote };
             priceInput.value = quote.averagePrice; $('agreedTotal').value = (quote.totalCents / 100).toFixed(2);
+            $('quoteHint').textContent='Было: '+previous+' €; по тарифам: '+D.formatMoney(quote.totalCents)+'. Подтвердите сохранением.';
             calculateTotal(); clearError();
-        } catch (error) { showError(error); }
+        } catch (error) {
+            if(error.code==='UNSUPPORTED_YEAR'&&error.year>=2027){missingTariff={year:error.year,month:error.month};$('missingTariffBtn').classList.remove('hidden');$('quoteHint').textContent=error.message;}
+            showError(error);
+        }
     };
     ['depositStatus', 'depositAmount', 'depositDate'].forEach(id => $(id).addEventListener(id === 'depositStatus' ? 'change' : 'input', calculateTotal));
     ['modalDepositStatus', 'modalDepositAmount', 'modalDepositDate'].forEach(id => $(id).addEventListener(id === 'modalDepositStatus' ? 'change' : 'input', () => { advanceDirty = true; refreshAdvanceForm('modal', state.selectedBooking); }));
@@ -380,18 +460,23 @@
         if (!canWrite()) { showError('Сейчас нет возможности сохранить бронь. Дождитесь соединения и загрузки.'); return; }
         let booking, operation;
         try {
+            if (!$('guestName').value.trim()) { $('guestName').focus(); showError('Укажите имя гостя.'); return; }
             if (state.editingBooking) {
-                booking = D.buildBookingEdit({ ...readBookingDetails(), total: $('agreedTotal').value, quote: quoteMatches() ? activeQuote.value : null }, editingBase());
-                operation = { type: 'updateBooking', id: booking.id, expectedBooking: state.editingBooking, booking };
+                booking=buildDraft();
+                operation={type:'updateBooking',id:booking.id,expectedBooking:state.editingBooking,booking};
+                if (quoteMatches()) operation.expectedTariffQuote=activeQuote.value;
             } else {
-                booking = D.buildBooking({ id: crypto.randomUUID(), ...readBookingDetails(), price: priceInput.value, quote: quoteMatches() ? activeQuote.value : null, createdAt: new Date().toISOString() });
-                booking.advancePayment = readAdvanceForm('deposit', booking);
-                operation = { type: 'add', booking };
+                booking=buildDraft();
+                const signature=JSON.stringify(booking);
+                if (!newBookingAttempt || newBookingAttempt.signature!==signature) newBookingAttempt={signature,id:crypto.randomUUID(),createdAt:new Date().toISOString()};
+                booking.id=newBookingAttempt.id; booking.createdAt=newBookingAttempt.createdAt;
+                operation={type:'add',booking};
+                if(pricingMode()==='tariff'&&activeQuote) operation.expectedTariffQuote=activeQuote.value;
             }
-        } catch (error) { showError(error); return; }
+        } catch (error) { showError(error); calculateTotal(); return; }
         if (await runOperation(operation)) {
-            resetForm();
-            toggleMobileView('bookings');
+            const id=booking.id;
+            resetForm(); toggleMobileView('bookings'); openDeleteModal(id);
         }
     };
     window.cancelBookingEdit = () => { if (!saving) { resetForm(); clearError(); toggleMobileView('bookings'); } };
@@ -522,6 +607,7 @@
         const files = Array.from(input.files || []);
         if (!files.length) return;
         const session = generation, sourceAdapter = adapter, ticket = ++importSequence;
+        const restoreTariffs = $('restoreTariffs').checked === true;
         const isCurrent = () => authStillCurrent() && generation === session && adapter === sourceAdapter && importSequence === ticket;
         const assertCurrent = () => {
             if (!isCurrent()) throw Object.assign(new Error('Сеанс импорта изменился.'), { code: 'backup/import-session' });
@@ -532,18 +618,25 @@
             const prepared = await B.prepareRecoveryFiles(files, assertCurrent);
             assertCurrent();
             if (!canWrite()) { showError('Календарь больше не готов к записи. Выберите файл ещё раз после подключения.'); return; }
-            if (!confirm(`Добавить брони из копии (${prepared.bookings.length})? Существующие записи и тарифы сохранятся. При конфликте весь импорт будет отменён.`)) return;
+            const years = restoreTariffs ? Object.keys(prepared.tariffsByYear || {}).sort() : [];
+            const tariffMessage = restoreTariffs ? (years.length ?
+                ' Восстановить также сохранённые таблицы: ' + years.join(', ') + '. Отсутствующие таблицы добавятся, уже заданные отличающиеся тарифы не будут заменены.' :
+                ' В этом файле нет сохранённых годовых таблиц; текущие тарифы сохранятся.') : ' Существующие тарифы сохранятся.';
+            if (!confirm(`Добавить брони из копии (${prepared.bookings.length})?${tariffMessage} При конфликте весь импорт будет отменён.`)) return;
             assertCurrent();
             if (!canWrite()) { showError('Календарь больше не готов к записи. Импорт отменён.'); return; }
-            if (await runOperation({ type: 'import', bookings: prepared.bookings }) && isCurrent()) {
-                $('syncBanner').textContent = 'Брони из копии проверены и сохранены. Существующие записи и тарифы сохранены.';
+            const operation = { type: 'import', bookings: prepared.bookings };
+            if (years.length) operation.tariffsByYear = prepared.tariffsByYear;
+            if (await runOperation(operation) && isCurrent()) {
+                $('syncBanner').textContent = years.length ? 'Брони и выбранные годовые таблицы восстановлены. Существующие записи сохранены.' :
+                    'Брони из копии проверены и сохранены. Существующие записи и тарифы сохранены.';
                 toggleMobileView('calendar');
             }
         } catch (error) {
             if (!isCurrent()) return; // never report or apply an older session's file in a new account
             showError(error instanceof SyntaxError ? 'Файл содержит некорректный JSON. Данные не изменены.' :
                 error?.code?.startsWith?.('backup/') ? B.errorText(error) : error);
-        } finally { if (importSequence === ticket) input.value = ''; }
+        } finally { if (importSequence === ticket) { input.value = ''; $('restoreTariffs').checked=false; } }
     };
 
     function reportIncome(today) {
@@ -620,7 +713,135 @@
             document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
         } catch { showError('Не удалось сформировать CSV. Проверьте период и данные.'); }
     };
+    function tariffValues() { return Array.from({length:12},(_,i)=>$('tariffMonth'+(i+1)).value); }
+    function tariffStrings(cents) { return cents.map(value=>value===null?'':(value/100).toFixed(2)); }
+    function tariffDirty() { return tariffDraft && JSON.stringify(tariffValues())!==JSON.stringify(tariffStrings(tariffDraft.base)); }
+    function renderTariffControls() {
+        if (!tariffDraft) return;
+        $('saveTariffsBtn').disabled=!canWrite();
+        $('copyPreviousTariffsBtn').disabled=saving||tariffDraft.year<=2027;
+        $('tariffYear').disabled=saving;
+        for(let i=1;i<=12;i++) $('tariffMonth'+i).disabled=saving;
+    }
+    function loadTariffDraft(year) {
+        const base=D.getYearTariffs(state.data,year);
+        tariffDraft={year,base};
+        $('tariffYear').value=String(year);
+        tariffStrings(base).forEach((value,i)=>{const field=$('tariffMonth'+(i+1));field.value=value;field.setAttribute('aria-invalid','false');});
+        $('tariffStatus').textContent='Только новые расчёты. Сохранённые брони не изменятся.';
+        renderTariffControls();
+    }
+    function openTariffEditor(year,returnView='more',month=0) {
+        if (tariffDirty() && !confirm('Есть несохранённые тарифы. Отменить изменения?')) return;
+        toggleMobileView('prices');
+        tariffReturn=returnView; loadTariffDraft(year);
+        if(month) $('tariffMonth'+month).focus();
+    }
+    $('tariffYear').addEventListener('change',()=>{
+        if (!tariffDraft) return;
+        const year=Number($('tariffYear').value);
+        if (!Number.isInteger(year)||year<2027||year>9999) { $('tariffStatus').textContent='Укажите год от 2027 до 9999.';$('tariffYear').value=String(tariffDraft.year);return; }
+        if(tariffDirty()&&!confirm('Отменить несохранённые тарифы и перейти к другому году?')) { $('tariffYear').value=String(tariffDraft.year);return; }
+        loadTariffDraft(year);
+    });
+    for(let i=1;i<=12;i++) $('tariffMonth'+i).addEventListener('input',()=>{
+        $('tariffMonth'+i).setAttribute('aria-invalid','false');
+        $('tariffStatus').textContent='Есть несохранённые изменения.';
+    });
+    $('copyPreviousTariffsBtn').onclick=()=>{
+        if(!tariffDraft||saving||tariffDraft.year<=2027) return;
+        const previous=D.getYearTariffs(state.data,tariffDraft.year-1);
+        if(previous.every(value=>value===null)) {
+            $('tariffStatus').textContent='В предыдущем году нет заданных ставок. Черновик не изменён.';return;
+        }
+        if(tariffValues().some(value=>value.trim())&&!confirm('Заменить поля черновика значениями предыдущего года? Сохранённые тарифы не изменятся до явного сохранения.')) return;
+        tariffStrings(previous).forEach((value,i)=>{const field=$('tariffMonth'+(i+1));field.value=value;field.setAttribute('aria-invalid','false');});
+        $('tariffStatus').textContent='Тарифы '+(tariffDraft.year-1)+' года скопированы только в черновик. Проверьте цены и нажмите «Сохранить тарифы», если согласны.';
+    };
+    $('cancelTariffsBtn').onclick=()=>{if(tariffDraft&&!saving) loadTariffDraft(tariffDraft.year);};
+    const returnFromTariffs=()=>{if(!saving) toggleMobileView(tariffReturn);};
+    $('tariffBackBtn').onclick=returnFromTariffs; $('tariffBackTop').onclick=returnFromTariffs;
+    $('saveTariffsBtn').onclick=async()=>{
+        if(!tariffDraft||!canWrite()) return;
+        const {year,base}=tariffDraft;
+        let record;
+        try { record=D.tariffRecord(tariffValues()); }
+        catch(error) {
+            $('tariffStatus').textContent=messageFor(error);
+            if(error.month) {const field=$('tariffMonth'+error.month);field.setAttribute('aria-invalid','true');field.focus();}
+            return;
+        }
+        if (base.some((value,i)=>value!==null && !$('tariffMonth'+(i+1)).value.trim()) &&
+            !confirm('Удалить указанные пустые тарифы выбранного года? Новые расчёты этих месяцев будут недоступны.')) return;
+        $('tariffStatus').textContent='Сохраняем тарифы…';
+        if(await runOperation({type:'setTariffs',year,expected:base,record})) {
+            loadTariffDraft(year); $('tariffStatus').textContent='Тарифы сохранены.'; calculateTotal();
+        } else $('tariffStatus').textContent='Не подтверждено. Черновик сохранён. При конфликте нажмите «Отменить изменения», чтобы загрузить подтверждённые ставки, затем повторите.';
+    };
+
+    function conflictDescription(booking,fields) {
+        const lines=[];
+        if(fields.includes('stay')) lines.push(`Заезд: ${dateLabel(booking.checkIn)} · выезд: ${dateLabel(booking.checkOut)} · ${D.getNights(booking.checkIn,booking.checkOut)} (ночей)`);
+        if(fields.includes('advancePayment')) {
+            try {
+                const a=D.getAdvancePayment(booking);
+                lines.push(a.status==='received' ? 'Залог получен: '+(a.amountCents===null?'сумма неизвестна':D.formatMoney(a.amountCents))+(a.receivedOn?' · '+dateLabel(a.receivedOn):' · дата не указана') : a.status==='not_received'?'Залог не получен':'Залог не отмечен');
+            } catch { lines.push('Залог: непригодная сумма'); }
+        }
+        const labels={guest:'Имя',phone:'Телефон',notes:'Заметки',guestCount:'Гости',arrivalTime:'Время заезда',departureTime:'Время выезда',cleaningStatus:'Уборка',inquirySource:'Источник'};
+        fields.filter(key=>!['stay','advancePayment'].includes(key)).forEach(key=>lines.push((labels[key]||key)+': '+(booking[key]??'не указано')));
+        try { const pay=D.getPaymentSummary(booking);lines.push('Согласовано: '+D.formatMoney(D.getBookingTotalCents(booking))+' · Получено: '+(pay.known?D.formatMoney(pay.receivedCents):'неизвестно')+' · Остаток: '+(pay.known?D.formatMoney(pay.remainingCents):'неизвестно')); } catch {lines.push('Проверьте совместимость суммы и оплат.');}
+        return lines.join('\n');
+    }
+    function showConflict(operation,info) {
+        if(!conflictDraft) conflictFocus=document.activeElement;
+        $('appContainer').inert=true; $('deleteModal').inert=true;
+        conflictDraft={operation,info};
+        $('conflictServer').checked=false;$('conflictDraft').checked=false;
+        $('conflictServerText').textContent=conflictDescription(info.server,info.fields);
+        $('conflictDraftText').textContent=conflictDescription(info.draft,info.fields);
+        $('conflictServerError').textContent=info.serverError||'';$('conflictDraftError').textContent=info.draftError||'';
+        $('conflictModal').classList.remove('hidden'); $('conflictTitle').focus(); renderConflictControls();
+    }
+    function renderConflictControls() {
+        if(!conflictDraft) return;
+        const {operation,info}=conflictDraft;
+        const exists=state.data.bookings.some(b=>b.id===operation.id);
+        $('conflictServer').disabled=!!info.serverError;$('conflictDraft').disabled=!!info.draftError;
+        const choice=$('conflictServer').checked?'server':$('conflictDraft').checked?'draft':null;
+        $('confirmConflictBtn').disabled=!exists||!canWrite()||!choice||!!info[choice+'Error'];
+        $('cancelConflictBtn').disabled=saving;
+        $('conflictStatus').textContent=!exists?'Бронь уже удалена. Изменения не будут сохранены.':saving?'Сохраняем…':!online?'Нет связи. Выбор не подтверждён.':'Выберите и подтвердите один вариант.';
+    }
+    function closeConflict() {
+        conflictDraft=null;$('conflictModal').classList.add('hidden');$('appContainer').inert=false;$('deleteModal').inert=false;conflictFocus?.focus?.();conflictFocus=null;
+    }
+    ['conflictServer','conflictDraft'].forEach(id=>$(id).addEventListener('change',renderConflictControls));
+    $('cancelConflictBtn').onclick=()=>{if(!saving) closeConflict();};
+    $('confirmConflictBtn').onclick=async()=>{
+        if(!conflictDraft||!canWrite()) return;
+        const {operation,info}=conflictDraft;
+        const choice=$('conflictServer').checked?'server':$('conflictDraft').checked?'draft':null;
+        if(!choice||info[choice+'Error']) return;
+        if(await runOperation(D.conflictResolution(operation,info,choice))) {
+            closeConflict();advanceDirty=false; resetForm(); toggleMobileView('bookings');openDeleteModal(operation.id);
+        }
+    };
+    $('conflictModal').addEventListener('keydown',event=>{
+        if(event.key==='Escape'&&!saving){event.preventDefault();closeConflict();}
+        if(event.key==='Tab') {
+            const controls=[...$('conflictModal').querySelectorAll('input,button')].filter(el=>!el.disabled);
+            if(!controls.length)return;
+            if(event.shiftKey&&(document.activeElement===controls[0]||!controls.includes(document.activeElement))){event.preventDefault();controls.at(-1).focus();}
+            else if(!event.shiftKey&&document.activeElement===controls.at(-1)){event.preventDefault();controls[0].focus();}
+        }
+    });
+
     window.toggleMobileView = view => {
+        if(state.currentView==='prices'&&view!=='prices') {
+            if(saving||(tariffDirty()&&!confirm('Отменить несохранённые тарифы?'))) return;
+            tariffDraft=null;
+        }
         ['navCal', 'navBookings', 'navAdd', 'navIncome', 'navMore'].forEach(id => { $(id).classList.remove('is-active'); $(id).removeAttribute?.('aria-current'); });
         ['sidebarPanel', 'calendarView', 'bookingsView', 'incomeView', 'moreView'].forEach(id => $(id).classList.add('hidden'));
         ['mobilePricesModal', 'mobileDataModal'].forEach(id => { $(id).classList.add('hidden'); $(id).classList.remove('flex'); });
@@ -628,10 +849,11 @@
         if (views[view]) {
             const [panel, nav] = views[view]; $(panel).classList.remove('hidden'); $(nav).classList.add('is-active'); $(nav).setAttribute?.('aria-current', 'page'); state.currentView = view;
         }
-        else if (view === 'prices') { renderPricesList('mobilePricesList'); $('mobilePricesModal').classList.remove('hidden'); $('mobilePricesModal').classList.add('flex'); $('navMore').classList.add('is-active'); }
+        else if (view === 'prices') { state.currentView='prices'; $('mobilePricesModal').classList.remove('hidden'); $('mobilePricesModal').classList.add('flex'); $('navMore').classList.add('is-active'); if(!tariffDraft){tariffReturn='more';loadTariffDraft(Math.max(2027,state.currentDate.getFullYear()));} }
         else if (view === 'data') { $('mobileDataModal').classList.remove('hidden'); $('mobileDataModal').classList.add('flex'); $('navMore').classList.add('is-active'); }
         if (view === 'bookings') renderBookingsList();
         if (view === 'income') renderIncome();
+        if (view === 'add') calculateTotal();
     };
     window.startNewBooking = () => { if (!saving) { resetForm(); clearError(); toggleMobileView('add'); } };
     function createDiv(cls) { const div = document.createElement('div'); div.className = cls; return div; }
@@ -759,17 +981,20 @@
         $('statsScope').textContent = 'Оплаты по броням с заездом в выбранном месяце. Неизвестные остатки в сумму не включены.';
     }
     function renderPricesList(id) {
-        const container = $(id); if (!container) return;
-        container.innerHTML = D.monthNames.map((month, index) => `<div class="flex justify-between items-center p-2 rounded-lg ${state.currentDate.getFullYear() === 2027 && index === state.currentDate.getMonth() ? 'bg-blue-50 border border-blue-200' : ''}"><span class="text-xs font-bold text-slate-500">${month}</span><span class="text-sm font-black text-blue-700">${D.DIRECT_RATES_2027[index]} €</span></div>`).join('');
+        const container=$(id); if(!container)return;
+        const year=Math.max(2027,state.currentDate.getFullYear()), rates=D.getYearTariffs(state.data,year);
+        container.innerHTML='<p class="ss-muted">'+year+' · €/ночь</p>'+D.monthNames.map((month,index)=>`<div class="ss-row"><span>${month}</span><strong>${rates[index]===null?'Не задано':D.formatMoney(rates[index])}</strong></div>`).join('');
     }
     function renderBookingDetails(booking) {
         const nights = D.getNights(booking.checkIn, booking.checkOut);
         const preparationOpen = $('bookingPrepDetails')?.open === true;
         const phone = String(booking.phone || ''), cleanPhone = phone.replace(/\D/g, '');
         const advanceText = advanceLabel(booking);
+        $('cardGuestText').value=D.guestText(booking,$('cardIncludePayments').checked===true);
         $('deleteModalInfo').innerHTML = `<div class="font-black text-xl mb-2">${escapeHtml(booking.guest || 'Гость')}</div>
             <div class="text-xs text-slate-500 mb-2">${escapeHtml(booking.checkIn)} → ${escapeHtml(booking.checkOut)}</div>
             <div class="font-bold text-blue-700 mb-4">${nights} ночей · ${D.formatMoney(D.getBookingTotalCents(booking))}</div>
+            <div class="r4-breakdown"><strong>Согласованная стоимость</strong><p class="ss-muted">${priceLabel(booking)}</p>${breakdownHtml(booking)}</div>
             ${advanceText ? `<div id="modalCurrentAdvance" class="${advanceClasses(booking)}">${advanceText}</div>` : ''}
             ${cleanPhone ? `<a href="https://wa.me/${cleanPhone}" target="_blank" rel="noopener noreferrer" class="block text-sm text-emerald-700 bg-emerald-50 p-3 rounded-lg mb-2">WhatsApp · ${escapeHtml(phone)}</a>` : ''}
             <details id="bookingPrepDetails" class="optional-details"><summary><span>Гости, подготовка и заметки</span></summary><div class="optional-fields">
@@ -810,7 +1035,7 @@
         const booking = state.data.bookings.find(record => record.id === id);
         if (!booking) return;
         $('deleteModalError').classList.add('hidden'); $('deleteModalChanged').classList.add('hidden');
-        advanceDirty = false; paymentAttempt = null;
+        advanceDirty = false; paymentAttempt = null; $('cardIncludePayments').checked=false; $('cardCopyStatus').textContent='';
         state.selectedBooking = JSON.parse(JSON.stringify(booking));
         $('paymentAmount').value = ''; $('paymentDate').value = ''; $('paymentNote').value = '';
         renderBookingDetails(booking); fillAdvanceEditor(booking);
@@ -858,7 +1083,7 @@
     function changeMonth(delta) { state.currentDate.setDate(1); state.currentDate.setMonth(state.currentDate.getMonth() + delta); render(); }
     $('prevMonth').onclick = () => changeMonth(-1); $('nextMonth').onclick = () => changeMonth(1);
     window.goToToday = () => { state.currentDate = new Date(); render(); };
-    document.addEventListener('keydown', event => { if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target.tagName)) { if (event.key === 'ArrowLeft') changeMonth(-1); if (event.key === 'ArrowRight') changeMonth(1); } });
+    document.addEventListener('keydown', event => { if (!conflictDraft && !['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target.tagName)) { if (event.key === 'ArrowLeft') changeMonth(-1); if (event.key === 'ArrowRight') changeMonth(1); } });
     let touchStart = null;
     $('calendarView').addEventListener('touchstart', event => { touchStart = [event.touches[0].clientX, event.touches[0].clientY]; }, { passive: true });
     $('calendarView').addEventListener('touchend', event => {
@@ -871,7 +1096,7 @@
         if (saving || backupReading) { showError('Дождитесь окончания сохранения или чтения копии, затем обновите калькулятор.'); return; }
         if (refreshing) return;
         if (!online) { showError('Нет связи. Подключитесь к интернету и повторите обновление.'); return; }
-        const hasDraft = bookingDraftFingerprint() !== bookingDraftBaseline || advanceDirty ||
+        const hasDraft = bookingDraftFingerprint() !== bookingDraftBaseline || advanceDirty || tariffDirty() || conflictDraft ||
             ['paymentAmount', 'paymentDate', 'paymentNote'].some(id => $(id).value !== '');
         if (hasDraft && !confirm('Есть несохранённые изменения. Обновить калькулятор и отменить их?')) return;
         try {
@@ -922,7 +1147,10 @@
                 $('fileInputDesktop').value = ''; $('fileInputMobile').value = '';
                 if (adapter) adapter.dispose();
                 adapter = null; loaded = false; online = false; saving = false; readError = false; writeError = false;
-                state.data = { bookings: [] }; state.selectedBooking = null; resetForm(); clearError();
+                state.data = { bookings: [] }; state.selectedBooking = null; tariffDraft=null; $('restoreTariffs').checked=false; $('cardIncludePayments').checked=false; closeConflict(); resetForm(); clearError();
+                $('cardGuestText').value=''; $('cardCopyStatus').textContent=''; $('conflictServerText').textContent='';$('conflictDraftText').textContent='';
+                $('tariffYear').value='';for(let i=1;i<=12;i++) $('tariffMonth'+i).value=''; $('tariffStatus').textContent='';
+                if(state.currentView==='prices') toggleMobileView('calendar');
                 $('deleteModal').classList.add('hidden'); render(); renderSync();
                 recoveryStatus?.classList.add('hidden');
                 $('loginScreen').classList.toggle('hidden', Boolean(user)); $('appContainer').classList.toggle('hidden', !user);
