@@ -60,7 +60,7 @@ function dom({ withoutRecoveryUI = false } = {}) {
                 this.validityChecks = (this.validityChecks || 0) + 1;
                 return id !== 'emailInput' || /^[^\s@]+@[^\s@]+$/.test(this.value.trim());
             },
-            focus() { this.focused = true; }, scrollIntoView() {},
+            focus() { this.focused = true; }, select() { this.selected = true; }, scrollIntoView() {},
             appendChild(child) { this.children.push(child); },
             click() { this.clicked = true; }, remove() { this.removed = true; },
             reset() {
@@ -180,7 +180,7 @@ class World {
             setInterval: (callback, delay) => {const id=c.intervals.size+1;c.intervals.set(id,{callback,delay});return id;},
             clearInterval: id => c.intervals.delete(id),
             addEventListener: (event, callback) => windowListeners.set(event, callback),
-            navigator: { clipboard: { writeText: async () => {} } },
+            navigator: { clipboard: { writeText: async value => { if(c.clipboardDenied) throw new Error('synthetic denied'); (c.clipboardTexts??=[]).push(value); } } },
             open: (...args) => c.windows.push(args),
             firebase: { SDK_VERSION:'10.8.1', initializeApp: config => assert.equal(Object.keys(config).length, 0), auth: () => auth, database: () => ({ ref }) }
         };
@@ -202,7 +202,7 @@ class World {
         c.failRead = () => c.subscriptions.data.forEach(item => item.error(Object.assign(new Error('synthetic denied'), { code: 'PERMISSION_DENIED' })));
         c.fill = (start, end, price = 60, guest = 'SYNTHETIC') => {
             c.get('checkIn').value = start; c.get('checkOut').value = end;
-            c.get('price').value = String(price); c.get('guestName').value = guest;
+            c.get('pricingMode').value='manual'; c.get('price').value = String(price); c.get('guestName').value = guest;
         };
         c.submit = () => c.get('bookingForm').onsubmit({ preventDefault() {} });
         c.signIn = () => c.get('loginForm').onsubmit({ preventDefault() {} });
@@ -796,7 +796,7 @@ test('date input listeners quote exact cross-month totals in the actual form', a
     c.get('checkIn').dispatch('change');
     assert.equal(c.get('price').value, 101.67);
     assert.equal(c.get('liveTotal').textContent, '305 €');
-    const pending = c.submit(); w.commit(c); await pending;
+    c.get('guestName').value='SYNTHETIC'; const pending = c.submit(); w.commit(c); await pending;
     assert.equal(w.data.bookings[0].totalCents, 30500);
     assert.equal(w.data.bookings[0].nightlyRates[0].cents, 8500);
     assert.equal(w.data.bookings[0].nightlyRates[1].cents, 11000);
@@ -807,7 +807,7 @@ test('manual price input invalidates the automatic quote', async () => {
     c.get('checkIn').value = '2027-06-30'; c.get('checkOut').value = '2027-07-03'; c.get('checkIn').dispatch('change');
     c.get('price').value = '99.99'; c.get('price').dispatch('input');
     assert.equal(c.get('liveTotal').textContent, '299,97 €');
-    const pending = c.submit(); w.commit(c); await pending;
+    c.get('guestName').value='SYNTHETIC'; const pending = c.submit(); w.commit(c); await pending;
     assert.equal(w.data.bookings[0].totalCents, 29997);
     assert.ok(w.data.bookings[0].nightlyRates.every(rate => rate.cents === 9999));
 });
@@ -815,9 +815,9 @@ test('manual price input invalidates the automatic quote', async () => {
 test('an unpriced year cannot accidentally reuse the 2027 table', () => {
     const w = new World(), c = w.client('A');
     c.get('checkIn').value = '2027-12-31'; c.get('checkOut').value = '2028-01-03'; c.get('checkIn').dispatch('change');
-    assert.equal(c.get('price').value, '0');
-    assert.match(c.get('quoteHint').textContent, /только для ночей 2027/);
-    assert.equal(c.get('liveTotal').textContent, '0 €');
+    assert.equal(c.get('price').value, '');
+    assert.match(c.get('quoteHint').textContent, /Январь 2028/);
+    assert.equal(c.get('liveTotal').textContent, '—');
 });
 
 test('old bookings open with an unknown advance payment without writing or inventing debt', async () => {
@@ -1791,5 +1791,219 @@ test('R1: ordinary single JSON download and normal input share the inclusive siz
         else{await p;assert.equal(c.transactions.length,0);assert.match(c.get('actionError').textContent,/10 485 760/);}
         assert.equal(w.data.bookings.length,expected?1:0);
         t.diagnostic('ordinary JSON '+size+': '+(expected?'download and import PASS':'both rejected'));
+    }
+});
+
+// r4 acceptance on the real app code, VM DOM + isolated retrying transaction store.
+function chooseDates(c,start,end,guest='SYNTHETIC R4') {
+    c.context.startNewBooking();c.get('guestName').value=guest;
+    c.get('checkIn').value=start;c.get('checkOut').value=end;c.get('checkIn').dispatch('change');
+}
+async function resolveChoice(w,c,choice) {
+    c.get('conflictServer').checked=choice==='server'; c.get('conflictDraft').checked=choice==='draft';
+    c.get(choice==='server'?'conflictServer':'conflictDraft').dispatch('change');
+    assert.equal(c.get('confirmConflictBtn').disabled,false);
+    const pending=c.get('confirmConflictBtn').onclick();w.commit(c);await pending;
+}
+test('R4-01/02 exact monthly guest quote, copy before/after, clipboard failure and report consistency',async()=>{
+    const w=new World(),c=w.client('A');
+    chooseDates(c,'2027-07-30','2027-08-03'); c.get('guestPhone').value='PRIVATE-SYNTHETIC';c.get('guestNotes').value='INTERNAL-SYNTHETIC';
+    c.setAdvance('deposit','received','100','2027-06-01');
+    assert.equal(c.get('liveTotal').textContent,'500 €');
+    assert.match(c.get('draftBreakdown').innerHTML,/Июль 2027: 2 × 110 €.*220 €/);
+    assert.match(c.get('draftBreakdown').innerHTML,/Август 2027: 2 × 140 €.*280 €/);
+    assert.doesNotMatch(c.get('draftGuestText').value,/Получено:|Осталось оплатить:/);
+    c.get('draftIncludePayments').checked=true;c.get('draftIncludePayments').dispatch('change');
+    const text=c.get('draftGuestText').value;
+    assert.match(text,/30\.07\.2027 – 03\.08\.2027 · 4 ночи/);assert.match(text,/Итого за квартиру: 500 €/);
+    assert.match(text,/Получено: 100 €.*Осталось оплатить: 400 €/s);
+    assert.doesNotMatch(text,/PRIVATE|INTERNAL|SYNTHETIC/);
+    await c.get('copyDraftGuestBtn').onclick();assert.equal(c.clipboardTexts[0],text);assert.equal(c.transactions.length,0);
+    c.clipboardDenied=true;await c.get('copyDraftGuestBtn').onclick();
+    assert.match(c.get('draftCopyStatus').textContent,/вручную/);assert.equal(c.get('draftGuestText').selected,true);
+    c.clipboardDenied=false;const p=c.submit();w.commit(c);await p;
+    const saved=w.data.bookings[0]; assert.equal(D.getBookingTotalCents(saved),50000);
+    const b=w.client('B');b.context.openDeleteModal(saved.id);
+    assert.doesNotMatch(b.get('cardGuestText').value,/Получено:|Осталось оплатить:/);
+    b.get('cardIncludePayments').checked=true;b.get('cardIncludePayments').dispatch('change');
+    await b.get('copyCardGuestBtn').onclick();assert.equal(b.clipboardTexts[0],text);
+    assert.match(b.get('deleteModalInfo').innerHTML,/Согласованная стоимость/);assert.equal(b.transactions.length,0);
+    const I=require('../income.js');
+    for(const [m,stay,cash,left] of [[6,0,10000,0],[7,22000,0,40000],[8,28000,0,40000],[0,50000,10000,40000]]) {
+        const report=I.getReport(w.data,2027,m,'2027-06-01');
+        assert.deepEqual([report.stay.totalCents,report.receipts.totalCents,report.balances.totalCents],[stay,cash,left]);
+        const csv=I.csv(report);assert.ok(csv.includes('"Согласовано всего"'));assert.ok(csv.includes('"Получено по дате · всего"'));
+    }
+    console.log('R4-01/02: 220+280=500; receipt 100; remaining 400; clipboard exact; no writes on copy');
+});
+test('R4-02/03 unknown payment, manual cents, individual and explicit free stay',async()=>{
+    const legacy=booking('old','2026-05-01','2026-05-03',{price:62.43,nightlyRates:[{date:'2026-05-01',cents:5981},{date:'2026-05-02',cents:6504}],advancePayment:{status:'not_received'}});
+    const w=new World({bookings:[legacy]}),c=w.client('A');c.context.openDeleteModal('old');
+    assert.match(c.get('cardGuestText').value,/59,81 €.*65,04 €.*124,85 €/s); assert.equal(c.transactions.length,0);
+    chooseDates(c,'2027-07-30','2027-08-03');c.get('pricingMode').value='manual';c.get('pricingMode').dispatch('change');c.get('price').value='99,99';c.get('price').dispatch('input');
+    assert.equal(c.get('liveTotal').textContent,'399,96 €');assert.match(c.get('draftPriceLabel').textContent,/Своя цена/);
+    assert.doesNotMatch(c.get('draftGuestText').value,/Получено:|Осталось оплатить:/);
+    c.get('draftIncludePayments').checked=true;c.get('draftIncludePayments').dispatch('change');
+    c.setAdvance('deposit','received','','');assert.match(c.get('draftGuestText').value,/сумма неизвестна/);
+    c.setAdvance('deposit','received','50','');assert.match(c.get('draftGuestText').value,/Дата получения не указана/);
+    const save=c.submit();w.commit(c);await save;
+    chooseDates(c,'2027-09-01','2027-09-02');c.get('pricingMode').value='free';c.get('pricingMode').dispatch('change');
+    assert.equal(c.get('liveTotal').textContent,'0 €');assert.match(c.get('draftGuestText').value,/Бесплатное/);
+    const free=c.submit();w.commit(c);await free;
+    assert.equal(w.data.bookings[2].totalCents,0);assert.equal(w.data.bookings[1].totalCents,39996);
+    assert.deepEqual(w.data.bookings[0],legacy);
+});
+test('R4-04/05 editor preserves draft, stores separate years and never reprices past agreements',async()=>{
+    const w=new World(),c=w.client('A');chooseDates(c,'2027-12-31','2028-01-03');
+    c.setAdvance('deposit','received','50','2027-12-01');
+    assert.equal(c.get('liveTotal').textContent,'—');assert.match(c.get('quoteHint').textContent,/Январь 2028/);
+    assert.equal(c.get('saveBookingBtn').disabled,true); c.get('missingTariffBtn').onclick();
+    assert.equal(c.get('tariffYear').value,'2028');assert.equal(c.get('tariffMonth1').focused,true);
+    assert.equal(c.get('tariffMonth2').value,''); c.get('tariffMonth1').value='80';
+    let p=c.get('saveTariffsBtn').onclick();w.commit(c);await p;
+    c.get('tariffBackBtn').onclick();assert.equal(c.get('checkIn').value,'2027-12-31');assert.equal(c.get('depositAmount').value,'50');
+    assert.equal(c.get('liveTotal').textContent,'220 €');
+    p=c.submit();w.commit(c);await p;const saved=clone(w.data.bookings[0]);
+    c.context.closeDeleteModal();c.context.toggleMobileView('prices');
+    c.get('tariffYear').value='2029';c.get('tariffYear').dispatch('change');c.get('tariffMonth1').value='91';
+    p=c.get('saveTariffsBtn').onclick();w.commit(c);await p;
+    c.get('tariffYear').value='2028';c.get('tariffYear').dispatch('change');c.get('tariffMonth1').value='90';
+    p=c.get('saveTariffsBtn').onclick();w.commit(c);await p;
+    assert.deepEqual(w.data.bookings[0],saved);assert.equal(D.quoteStay('2027-12-31','2028-01-03',w.data).totalCents,24000);
+    assert.equal(D.quoteStay('2027-12-31','2028-01-01',w.data).totalCents,6000);
+    const next=w.client('B');next.context.toggleMobileView('prices');next.get('tariffYear').value='2029';next.get('tariffYear').dispatch('change');
+    assert.equal(next.get('tariffMonth1').value,'91.00');assert.equal(next.get('tariffMonth2').value,'');
+    next.get('tariffMonth2').value='0';await next.get('saveTariffsBtn').onclick();assert.equal(next.transactions.length,0);
+    assert.equal(next.get('tariffMonth2')['aria-invalid'],'true');assert.equal(next.get('tariffMonth2').focused,true);
+    console.log('R4-04/05: 2028 80→90; new 240; saved 220; 2029 91; blank month preserved');
+});
+test('R4-05 simultaneous year edits conflict, different years merge, offline retains draft',async()=>{
+    const w=new World(),a=w.client('A'),b=w.client('B');
+    for(const c of [a,b]){c.context.toggleMobileView('prices');c.get('tariffYear').value='2028';c.get('tariffYear').dispatch('change');}
+    a.get('tariffMonth1').value='80';b.get('tariffMonth1').value='90';
+    const pa=a.get('saveTariffsBtn').onclick(),pb=b.get('saveTariffsBtn').onclick();
+    w.commit(a);w.commit(b);await Promise.all([pa,pb]);assert.equal(D.getYearTariffs(w.data,2028)[0],8000);
+    assert.equal(b.get('tariffMonth1').value,'90');assert.match(b.get('tariffStatus').textContent,/Не подтверждено/);
+    b.connect(false);await b.get('saveTariffsBtn').onclick();assert.equal(b.get('tariffMonth1').value,'90');
+    b.connect(true);b.get('cancelTariffsBtn').onclick();assert.equal(b.get('tariffMonth1').value,'80.00');
+});
+test('R4-08 date conflict displays both, explicit server/draft/cancel, offline and reopen',async()=>{
+    for (const choice of ['server','draft','cancel']) {
+        const old=booking('s','2027-02-01','2027-02-06',{advancePayment:{status:'received',amountCents:10000}});
+        const w=new World({bookings:[old]}),a=w.client('A'),b=w.client('B');
+        a.edit('s');b.edit('s');
+        a.get('checkOut').value='2027-02-07';a.get('checkOut').dispatch('change');
+        b.get('checkOut').value='2027-02-08';b.get('checkOut').dispatch('change');
+        b.connect(false);await b.submit();assert.equal(b.transactions.length,0);
+        const first=a.submit();w.commit(a);await first;b.connect(true);b.receive(w.data);
+        const second=b.submit();if(w.pending.some(x=>x.client===b))w.commit(b);await second;
+        assert.equal(w.data.bookings[0].checkOut,'2027-02-07');assert.equal(b.get('conflictModal').classList.contains('hidden'),false);
+        assert.match(b.get('conflictServerText').textContent,/07\.02\.2027/);assert.match(b.get('conflictDraftText').textContent,/08\.02\.2027/);
+        assert.equal(b.get('confirmConflictBtn').disabled,true);
+        if(choice==='cancel') b.get('cancelConflictBtn').onclick();
+        else await resolveChoice(w,b,choice);
+        const expected=choice==='draft'?'2027-02-08':'2027-02-07';assert.equal(w.data.bookings[0].checkOut,expected);
+        assert.equal(D.getBookingTotalCents(w.data.bookings[0]),30000);assert.equal(D.getPaymentSummary(w.data.bookings[0]).remainingCents,20000);
+        const c=w.client('C');c.context.openDeleteModal('s');assert.match(c.get('cardGuestText').value,new RegExp(expected.split('-').reverse().join('\\.')));
+    }
+});
+test('R4-09 concurrent advance choices and cancellation preserve exactly one amount',async()=>{
+    for(const choice of ['server','draft','cancel']) {
+        const old=booking('s','2027-02-01','2027-02-06',{advancePayment:{status:'not_received'}});
+        const w=new World({bookings:[old]}),a=w.client('A'),b=w.client('B');
+        a.context.openDeleteModal('s');b.context.openDeleteModal('s');
+        a.setAdvance('modal','received','100','2027-01-20');b.setAdvance('modal','received','150','2027-01-21');
+        const pa=a.saveAdvance(),pb=b.saveAdvance();w.commit(a);w.commit(b);await Promise.all([pa,pb]);
+        assert.equal(w.data.bookings[0].advancePayment.amountCents,10000);
+        assert.match(b.get('conflictServerText').textContent,/100 €/);assert.match(b.get('conflictDraftText').textContent,/150 €/);
+        if(choice==='cancel') b.get('cancelConflictBtn').onclick();else await resolveChoice(w,b,choice);
+        const pay=D.getPaymentSummary(w.data.bookings[0]);assert.equal(pay.receivedCents,choice==='draft'?15000:10000);
+        assert.equal(pay.remainingCents,choice==='draft'?15000:20000);assert.equal(pay.entries.length,0);
+    }
+});
+
+test('Owner 3.3: copying the previous year is editable local draft; cancel, offline, confirm and re-open',async()=>{
+    const w=new World(),a=w.client('A'),b=w.client('B');
+    a.context.toggleMobileView('prices');
+    assert.equal(a.get('copyPreviousTariffsBtn').disabled,true);
+    a.get('tariffYear').value='2028';a.get('tariffYear').dispatch('change');
+    a.get('copyPreviousTariffsBtn').onclick();
+    assert.equal(a.get('tariffMonth1').value,'60.00');
+    assert.equal(a.get('tariffMonth8').value,'140.00');assert.equal(a.transactions.length,0);
+    a.get('tariffMonth1').value='80';a.get('tariffMonth1').dispatch('input');
+    a.connect(false);await a.get('saveTariffsBtn').onclick();a.connect(true);a.receive(w.data);
+    assert.equal(a.get('tariffMonth1').value,'80');assert.equal(D.getYearTariffs(w.data,2028)[0],null);
+    a.get('cancelTariffsBtn').onclick();assert.equal(a.get('tariffMonth1').value,'');
+    a.get('copyPreviousTariffsBtn').onclick();a.get('tariffMonth1').value='90';a.get('tariffMonth2').value='';
+    let save=a.get('saveTariffsBtn').onclick();w.commit(a);await save;
+    assert.equal(D.getYearTariffs(w.data,2028)[0],9000);assert.equal(D.getYearTariffs(w.data,2028)[1],null);
+    b.context.toggleMobileView('prices');b.get('tariffYear').value='2028';b.get('tariffYear').dispatch('change');
+    assert.equal(b.get('tariffMonth1').value,'90.00');assert.equal(b.get('tariffMonth2').value,'');
+    b.confirmResult=false;b.get('copyPreviousTariffsBtn').onclick();assert.equal(b.get('tariffMonth1').value,'90.00');
+    b.confirmResult=true;b.get('tariffYear').value='2029';b.get('tariffYear').dispatch('change');b.get('copyPreviousTariffsBtn').onclick();
+    assert.equal(b.get('tariffMonth1').value,'90.00');assert.equal(b.get('tariffMonth2').value,'');assert.equal(D.getYearTariffs(w.data,2029)[0],null);
+    b.get('cancelTariffsBtn').onclick();b.get('tariffYear').value='2030';b.get('tariffYear').dispatch('change');b.get('copyPreviousTariffsBtn').onclick();
+    assert.match(b.get('tariffStatus').textContent,/нет заданных ставок/);assert.equal(b.get('tariffMonth1').value,'');
+});
+test('Owner 3.4: guest payment checkbox changes only text, default off in form and card, resets on new card',async()=>{
+    const w=new World(),c=w.client('A');chooseDates(c,'2027-07-30','2027-08-03');
+    c.setAdvance('deposit','received','100','2027-06-01');
+    const without=c.get('draftGuestText').value;
+    assert.match(without,/500 €/);assert.doesNotMatch(without,/Получено:|залог:|Осталось оплатить:/i);
+    c.get('draftIncludePayments').checked=true;c.get('draftIncludePayments').dispatch('change');
+    assert.match(c.get('draftGuestText').value,/Получено: 100 €.*В том числе залог: 100 €.*Осталось оплатить: 400 €/s);
+    c.get('draftIncludePayments').checked=false;c.get('draftIncludePayments').dispatch('change');
+    assert.equal(c.get('draftGuestText').value,without);await c.get('copyDraftGuestBtn').onclick();assert.equal(c.clipboardTexts[0],without);
+    assert.equal(c.transactions.length,0);const save=c.submit();w.commit(c);await save;
+    const original=clone(w.data),id=w.data.bookings[0].id;
+    assert.equal(c.get('cardGuestText').value,without);
+    c.get('cardIncludePayments').checked=true;c.get('cardIncludePayments').dispatch('change');await c.get('copyCardGuestBtn').onclick();
+    assert.match(c.clipboardTexts[1],/Осталось оплатить: 400 €/);c.get('cardIncludePayments').checked=false;c.get('cardIncludePayments').dispatch('change');
+    assert.equal(c.get('cardGuestText').value,without);assert.deepEqual(w.data,original);
+    c.get('cardIncludePayments').checked=true;c.context.closeDeleteModal();c.context.openDeleteModal(id);
+    assert.equal(c.get('cardIncludePayments').checked,false);assert.equal(c.get('depositAmount').value,'');
+});
+test('Owner JSON: ordinary upload defaults to bookings only; explicit restore and repeated import recover rates; conflicting year aborts atomically',async()=>{
+    const old=booking('legacy','2026-01-22','2026-02-22',{price:12.90,advancePayment:{status:'received',amountCents:40000}});
+    const tables={'2028':{version:1,m01:9000},'2029':{version:1}};
+    const source={bookings:[old],tariffsByYear:tables};
+    const w=new World(),c=w.client('A');
+    assert.equal(c.get('restoreTariffs').checked===true,false);
+    let p=c.import(source);await flush();w.commit(c);await p;
+    assert.deepEqual(w.data,{bookings:[old]});
+    c.get('restoreTariffs').checked=true;p=c.import(source);await flush();w.commit(c);await p;
+    assert.deepEqual(w.data,source);assert.equal(c.get('restoreTariffs').checked,false);
+    const exported=await c.export();assert.deepEqual(exported.tariffsByYear,tables);
+    c.get('restoreTariffs').checked=true;p=c.import(exported);await flush();w.commit(c);await p;assert.deepEqual(w.data,source);
+    c.get('restoreTariffs').checked=true;
+    p=c.import({bookings:[booking('new','2027-03-01','2027-03-03')],tariffsByYear:{'2028':{version:1,m01:8000}}});
+    await flush();if(w.pending.some(x=>x.client===c)) w.commit(c);await p;assert.deepEqual(w.data,source);assert.match(c.get('actionError').textContent,/2028/);
+    const empty=new World(),e=empty.client('B');e.get('restoreTariffs').checked=true;p=e.import(exported);await flush();empty.commit(e);await p;
+    assert.deepEqual(empty.data,source);e.context.toggleMobileView('prices');e.get('tariffYear').value='2028';e.get('tariffYear').dispatch('change');
+    assert.equal(e.get('tariffMonth1').value,'90.00');assert.equal(D.quoteStay('2027-12-31','2028-01-03',empty.data).totalCents,24000);
+});
+test('Owner sync: changed dates and one payment survive loss of connectivity and repeated delivery; draft and report match',async()=>{
+    const I=require('../income.js');
+    for(const paymentFirst of [true,false]){
+        const w=new World({bookings:[booking('s','2027-02-01','2027-02-06',{advancePayment:{status:'not_received'}})]});
+        const a=w.client('A'),b=w.client('B');a.edit('s');b.context.openDeleteModal('s');
+        a.get('checkOut').value='2027-02-07';a.get('checkOut').dispatch('change');b.setPayment('100','2027-02-02','учебный платёж');
+        a.connect(false);b.connect(false);await a.submit();await b.savePayment();assert.equal(w.pending.length,0);
+        a.connect(true);b.connect(true);a.receive(w.data);b.receive(w.data);
+        assert.equal(a.get('checkOut').value,'2027-02-07');assert.equal(b.get('paymentAmount').value,'100');
+        const pa=a.submit(),pb=b.savePayment();b.connect(false);
+        assert.equal(b.get('paymentAmount').value,'100');assert.equal(b.get('syncBanner').dataset.kind,'saving');
+        b.connect(true);
+        let paymentOp;
+        if(paymentFirst){paymentOp=w.commit(b,{holdAck:true});w.commit(a);}
+        else{w.commit(a);paymentOp=w.commit(b,{holdAck:true});}
+        const confirmed=clone(w.data);
+        assert.deepEqual(clone(paymentOp.update(clone(confirmed))),confirmed,'same delivery cannot add a second receipt');
+        w.acknowledge();await Promise.all([pa,pb]);assert.equal(b.get('paymentAmount').value,'');
+        const reopened=w.client('C');reopened.context.openDeleteModal('s');assert.match(reopened.get('deleteModalInfo').innerHTML,/2027-02-07/);
+        const record=w.data.bookings[0],summary=D.getPaymentSummary(record),r=I.getReport(w.data,2027,2,'2027-02-20');
+        assert.deepEqual([record.checkOut,summary.entries.length,summary.receivedCents,summary.remainingCents],['2027-02-07',1,10000,20000]);
+        assert.deepEqual([r.stay.totalCents,r.receipts.totalCents,r.balances.totalCents],[30000,10000,20000]);
+        assert.match(I.csv(r),/"Доплата";"s".*?"100,00"/);assert.equal(r.receipts.rows.length,1);
     }
 });

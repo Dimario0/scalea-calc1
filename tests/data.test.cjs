@@ -887,13 +887,15 @@ test('editing also preserves a newer deposit and payment-deletion tombstones', (
     assert.deepEqual(result.bookings[0].paymentEntries, {});
 });
 
-test('two concurrent detail edits conflict rather than silently overwriting each other', () => {
+test('edits of different fields merge without overwriting either', () => {
     const original = knownBooking();
     const first = D.buildBookingEdit({ guest: 'First' }, original);
     const second = D.buildBookingEdit({ notes: 'Second' }, original);
     const committed = D.reduceOperation(bookingRoot(original), { type: 'updateBooking', id: 'A', expectedBooking: original, booking: first });
-    assert.throws(() => D.reduceOperation(committed, { type: 'updateBooking', id: 'A', expectedBooking: original, booking: second }), hasCode('RECORD_CHANGED'));
-    assert.equal(committed.bookings[0].guest, 'First');
+    const merged=D.reduceOperation(committed, { type: 'updateBooking', id: 'A', expectedBooking: original, booking: second });
+    assert.equal(merged.bookings[0].guest, 'First'); assert.equal(merged.bookings[0].notes, 'Second');
+    const third=D.buildBookingEdit({guest:'Third'},original);
+    assert.throws(()=>D.reduceOperation(committed,{type:'updateBooking',id:'A',expectedBooking:original,booking:third}),hasCode('RECORD_CHANGED'));
 });
 
 test('an edit retry rechecks overlap against bookings created after the form opened', () => {
@@ -942,4 +944,66 @@ test('all detail, ledger, deletion and unknown metadata fields survive export an
     const imported = D.reduceOperation({ bookings: [] }, { type: 'import', bookings: D.prepareImport(exported).bookings });
     assert.deepEqual(imported.bookings[0], booking);
     assert.equal(D.getPaymentSummary(imported.bookings[0]).remainingCents, 20500);
+});
+
+test('R4 tariff persistence is additive and exact, including empty 2027 year marker',()=>{
+    const initial={bookings:[],prices:[50],custom:{untouched:true}};
+    const year=(data,n,input)=>D.reduceOperation(data,{type:'setTariffs',year:n,expected:D.getYearTariffs(data,n),record:D.tariffRecord([input,...Array(11).fill('')])});
+    assert.deepEqual(D.getYearTariffs(initial,2027),D.DIRECT_RATES_2027.map(x=>x*100));
+    let data=year(initial,2028,'80');data=year(data,2029,'91');
+    assert.equal(D.quoteStay('2027-12-31','2028-01-03',data).totalCents,22000);
+    const saved=D.buildBooking({id:'cross',checkIn:'2027-12-31',checkOut:'2028-01-03',pricingMode:'tariff'},data);
+    data=D.reduceOperation(data,{type:'add',booking:saved,expectedTariffQuote:D.quoteStay(saved.checkIn,saved.checkOut,data)});
+    data=year(data,2028,'90');assert.equal(D.getBookingTotalCents(data.bookings[0]),22000);
+    assert.equal(D.quoteStay(saved.checkIn,saved.checkOut,data).totalCents,24000);assert.equal(D.getYearTariffs(data,2029)[0],9100);
+    data=year(data,2027,'');assert.deepEqual(D.getYearTariffs(D.normalizeData(JSON.parse(JSON.stringify(data))),2027),Array(12).fill(null));
+    assert.deepEqual(data.prices,initial.prices);assert.deepEqual(data.custom,initial.custom);
+    assert.throws(()=>D.tariffRecord(['1.001',...Array(11).fill('')]),hasCode('INVALID_TARIFF'));
+});
+test('R4 stale tariff quote is refused at transaction and archived bookings remain valid',()=>{
+    const data={bookings:[]}, quote=D.quoteStay('2027-07-30','2027-08-03',data);
+    const saved=D.buildBooking({id:'stale',checkIn:'2027-07-30',checkOut:'2027-08-03',pricingMode:'tariff',quote},data);
+    const changed=D.reduceOperation(data,{type:'setTariffs',year:2027,expected:D.getYearTariffs(data,2027),record:D.tariffRecord(D.DIRECT_RATES_2027.map((v,i)=>String(i===6?111:v)))});
+    assert.throws(()=>D.reduceOperation(changed,{type:'add',booking:saved,expectedTariffQuote:quote}),hasCode('TARIFF_CHANGED'));
+    assert.equal(D.getBookingTotalCents(saved),50000);
+});
+test('R4 explicit conflict choices are guarded against later changes and delete, overlap invalidates draft',()=>{
+    const original=legacy('s','2027-02-01','2027-02-06',60,{advancePayment:{status:'not_received'}});
+    const make=end=>({type:'updateBooking',id:'s',expectedBooking:original,booking:D.buildBookingEdit({checkOut:end},original)});
+    const first=D.reduceOperation({bookings:[original]},make('2027-02-07'));
+    const op=make('2027-02-08');
+    let info;try{D.reduceOperation(first,op);}catch(e){assert.equal(e.code,'RECORD_CHANGED');info=e.conflict;}
+    assert.ok(info);const resolve=D.conflictResolution(op,info,'draft');
+    const chosen=D.reduceOperation(first,resolve);assert.equal(chosen.bookings[0].checkOut,'2027-02-08');
+    assert.deepEqual(D.reduceOperation(chosen,resolve),chosen);
+    const later=D.reduceOperation(first,{type:'advancePayment',id:'s',expectedAdvancePayment:{status:'not_received'},advancePayment:{status:'received',amountCents:10000}});
+    assert.throws(()=>D.reduceOperation(later,resolve),hasCode('RECORD_CHANGED'));
+    const deleted=D.reduceOperation(first,{type:'delete',id:'s',expectedBooking:first.bookings[0]});
+    assert.throws(()=>D.reduceOperation(deleted,resolve),hasCode('DELETED_BOOKING'));
+    const occupied=legacy('block','2027-02-07','2027-02-09',60);
+    try{D.reduceOperation({bookings:[first.bookings[0],occupied]},op);assert.fail('expected conflict');}catch(e){assert.equal(e.code,'RECORD_CHANGED');assert.ok(e.conflict.draftError);assert.equal(e.conflict.serverError,undefined);}
+});
+
+test('Owner JSON: restoration preserves old bookings and current tables, rejects invalid or conflicting tables atomically',()=>{
+    const old=root(),snapshot={bookings:[fresh('new','2027-06-28','2027-07-03')],tariffsByYear:{'2028':{version:1,m01:9000},'2029':{version:1}}};
+    const prepared=D.prepareImport(snapshot);
+    assert.deepEqual(prepared,snapshot);
+    const merged=D.reduceOperation(old,{type:'import',...prepared});
+    assert.deepEqual(merged.bookings,[...old.bookings,...snapshot.bookings]);
+    assert.deepEqual(merged.tariffsByYear,snapshot.tariffsByYear);
+    assert.deepEqual(D.reduceOperation(merged,{type:'import',...prepared}),merged);
+    assert.deepEqual(D.getYearTariffs(merged,2029),Array(12).fill(null));
+    assert.equal(D.quoteStay('2027-12-31','2028-01-03',merged).totalCents,24000);
+    assert.deepEqual(D.reduceOperation(old,{type:'import',bookings:prepared.bookings}).tariffsByYear,undefined);
+    const before=clone(merged);
+    const different={bookings:[fresh('another','2027-08-01','2027-08-02')],tariffsByYear:{'2028':{version:1,m01:8000}}};
+    assert.throws(()=>D.reduceOperation(merged,{type:'import',...different}),hasCode('TARIFF_IMPORT_CONFLICT'));
+    assert.deepEqual(merged,before);
+    for(const tables of [null,{'2028':{version:1,m01:0}},{'2026':{version:1}},{'2028':{version:2}}]){
+        assert.throws(()=>D.prepareImport({bookings:[],tariffsByYear:tables}),hasCode('INVALID_TARIFF'));
+        assert.throws(()=>D.reduceOperation(old,{type:'import',bookings:[],tariffsByYear:tables}),hasCode('INVALID_TARIFF'));
+    }
+    const edited2027={bookings:[],tariffsByYear:{'2027':{version:1,m01:6100}}};
+    assert.deepEqual(D.reduceOperation({bookings:[]},{type:'import',...edited2027}),edited2027);
+    assert.throws(()=>D.reduceOperation({bookings:[],tariffsByYear:{'2029':{version:1}}},{type:'import',bookings:[],tariffsByYear:{'2029':{version:1,m01:9000}}}),hasCode('TARIFF_IMPORT_CONFLICT'));
 });

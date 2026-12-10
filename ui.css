@@ -1995,3 +1995,36 @@ body[data-preview="true"] .rounded-full { border-radius:9999px; }
 body[data-preview="true"] .bg-emerald-400 { background:#34d399; }
 body[data-preview="true"] .bg-rose-500 { background:#f43f5e; }
 body[data-preview="true"] .bg-amber-400 { background:#fbbf24; }
+
+/* r4: agreed nightly detail, year tariff editor, and explicit conflict choice. */
+.r4-price-controls,.r4-tariff-grid,.r4-actions,.r4-conflict-options {display:grid; gap:12px; min-width:0;}
+.r4-breakdown {background:#edf4fb;border:1px solid #cad9ea;border-radius:14px;padding:12px; margin-top:12px; min-width:0;}
+.r4-breakdown .price-total {margin-top:10px; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;}
+.r4-breakdown .price-total strong {font-size:1.8rem; overflow-wrap:anywhere;}
+.r4-night-row {display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid #d9e4ef;}
+.r4-night-row span,.r4-night-row strong {overflow-wrap:anywhere;}
+.r4-guest-copy {padding:14px;margin:12px 0;min-width:0;}
+.r4-guest-copy h3 {font-size:1.06rem;font-weight:700;margin-bottom:8px;}
+.r4-guest-copy textarea {width:100%;resize:vertical;white-space:pre-wrap;overflow-wrap:anywhere;font-size:1rem;}
+.r4-error {color:#98351e;font-weight:600;}
+.r4-conflict-modal {z-index:1000;}
+.r4-conflict-options {border:0;padding:0;margin:12px 0;}
+.r4-conflict-options legend {font-weight:700;margin-bottom:8px;}
+.r4-conflict-option {border:1px solid #cad9ea;border-radius:14px;padding:12px;display:grid;gap:8px;cursor:pointer;min-height:44px;min-width:0;overflow-wrap:anywhere;}
+.r4-conflict-option:has(input:checked) {border:2px solid #1b4f9e;background:#eef5ff;}
+.r4-conflict-option input {justify-self:start;width:22px;height:22px;}
+.r4-conflict-option span {white-space:pre-wrap;font-size:1rem;}
+#mobilePricesModal input,#mobilePricesModal button,.r4-guest-copy button,.r4-conflict-modal button,#missingTariffBtn {min-height:44px;}
+#mobilePricesModal input[aria-invalid="true"],.r4-price-section input[aria-invalid="true"] {border:2px solid #98351e;}
+.r4-guest-copy textarea:focus-visible,.r4-conflict-option:focus-within,#mobilePricesModal input:focus-visible {outline:3px solid #1b4f9e;outline-offset:2px;}
+@media(min-width:701px) {
+  .r4-tariff-grid {grid-template-columns:repeat(3,minmax(0,1fr));}
+  .r4-conflict-options {grid-template-columns:repeat(2,minmax(0,1fr));}
+  .booking-form>fieldset {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:12px;}
+  .booking-form>fieldset .form-submit {grid-column:1/-1;}
+  .r4-price-section {grid-column:2;grid-row:1/span 2;}
+}
+
+.r4-guest-option {display:flex;align-items:center;gap:10px;min-height:44px;font-size:.94rem;line-height:1.4;margin:4px 0 8px;cursor:pointer;}
+.r4-guest-option input[type=checkbox] {flex:0 0 auto;width:20px;height:20px;accent-color:#2563eb;}
+#copyPreviousTariffsBtn {margin:8px 0 12px;}

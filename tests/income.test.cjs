@@ -87,3 +87,28 @@ test('CSV detailed rows, exact decimal amounts, BOM, formula-safe user fields',(
     assert.ok(csv.includes('"Уточнить"')); assert.ok(csv.includes('"2027-02-01"'));
     assert.ok(csv.split('\r\n').length>10);
 });
+
+test('Owner release: 475 and 250 euros; 800 fully paid history and separate free April; tariffs alter new quotes only',()=>{
+    const old1=D.buildBookingEdit({total:'400'},b('old1','2026-01-22','2026-02-22',15,{advancePayment:advance(40000)}));
+    const old2=D.buildBookingEdit({total:'400'},b('old2','2026-02-22','2026-03-22',15,{advancePayment:advance(40000)}));
+    const april=D.buildBookingEdit({total:'0'},b('april','2026-04-05','2026-04-08'));
+    const auto=(id,start,end,root)=>D.buildBooking({id,guest:'Учебный '+id,checkIn:start,checkOut:end,pricingMode:'tariff',advancePayment:{status:'not_received'}},root);
+    let original={bookings:[old1,old2,april],tariffsByYear:{'2028':{version:1,m01:8000}}};
+    original.bookings.push(auto('475','2027-06-28','2027-07-03',original),auto('250','2027-07-31','2027-08-02',original),auto('220','2027-12-31','2028-01-03',original));
+    assert.deepEqual(original.bookings.map(D.getBookingTotalCents),[40000,40000,0,47500,25000,22000]);
+    let changed=D.reduceOperation(original,{type:'setTariffs',year:2027,expected:D.getYearTariffs(original,2027),record:{version:1,m06:9900,m07:13000,m08:15500,m12:6000}});
+    changed=D.reduceOperation(changed,{type:'setTariffs',year:2028,expected:D.getYearTariffs(changed,2028),record:{version:1,m01:9000}});
+    assert.equal(D.quoteStay('2027-12-31','2028-01-03',changed).totalCents,24000);
+    assert.equal(D.quoteStay('2027-06-28','2027-07-03',changed).totalCents,55700);
+    assert.deepEqual(changed.bookings,original.bookings);
+    for(const yr of [2026,2027,2028])for(let month=0;month<=12;month++){
+        const before=I.getReport(original,yr,month,'2027-06-01'),after=I.getReport(changed,yr,month,'2027-06-01');
+        assert.deepEqual(after,before);assert.equal(I.csv(after),I.csv(before));
+    }
+    const r=I.getReport(changed,2026,0,'2027-06-01'),csv=I.csv(r);
+    assert.deepEqual([r.stay.totalCents,r.receipts.totalCents,r.undated.totalCents,r.balances.totalCents],[80000,0,80000,0]);
+    assert.equal(r.stay.rows.find(row=>row.id==='april').pastNights,3);assert.equal(r.stay.rows.find(row=>row.id==='april').totalCents,0);
+    assert.match(csv,/"Согласовано всего".*?"800,00"/);assert.match(csv,/"Без даты · всего".*?"800,00"/);
+    assert.equal(D.getPaymentSummary(old1).fullyPaid,true);assert.equal(D.getPaymentSummary(old2).fullyPaid,true);
+    assert.throws(()=>D.quoteStay('2028-01-31','2028-02-02',changed),e=>e.code==='UNSUPPORTED_YEAR'&&e.year===2028&&e.month===2);
+});
